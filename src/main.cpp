@@ -6,10 +6,12 @@
 
 namespace {
 constexpr wchar_t CLASS_NAME[] = L"MacosSur.ControlCenter";
+constexpr wchar_t BAR_CLASS_NAME[] = L"MacosSur.MenuBar";
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT TRAY_ID = 1;
 constexpr int WIDTH = 356;
 constexpr int HEIGHT = 268;
+constexpr int BAR_HEIGHT = 34;
 constexpr COLORREF BG = RGB(24, 26, 31);
 constexpr COLORREF CARD = RGB(39, 42, 49);
 constexpr COLORREF CARD_HOVER = RGB(53, 57, 66);
@@ -19,6 +21,7 @@ constexpr COLORREF ACCENT = RGB(69, 145, 255);
 
 enum Action { None, TouchKeyboard, LockScreen };
 HWND g_window;
+HWND g_bar;
 NOTIFYICONDATAW g_tray{};
 Action g_hover = None;
 bool g_trackingMouse;
@@ -77,6 +80,82 @@ void DrawLock(HDC dc, int x, int y) {
     Ellipse(dc, x - 2, y + 4, x + 2, y + 8);
     SelectObject(dc, old); DeleteObject(dot);
     SelectObject(dc, oldPen); DeleteObject(pen);
+}
+
+BYTE BatteryPercent() {
+    SYSTEM_POWER_STATUS power{};
+    return GetSystemPowerStatus(&power) && power.BatteryLifePercent <= 100 ? power.BatteryLifePercent : 255;
+}
+
+void DrawBattery(HDC dc, int x, int y, BYTE percent) {
+    RECT body{ x, y - 7, x + 25, y + 7 };
+    HPEN outline = CreatePen(PS_SOLID, 1, SECONDARY);
+    HGDIOBJ oldPen = SelectObject(dc, outline);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+    RoundRect(dc, body.left, body.top, body.right, body.bottom, 3, 3);
+    MoveToEx(dc, body.right + 2, y - 3, nullptr); LineTo(dc, body.right + 2, y + 3);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(outline);
+    if (percent <= 100) {
+        int fillWidth = (21 * percent) / 100;
+        RECT fill{ x + 2, y - 5, x + 2 + fillWidth, y + 5 };
+        HBRUSH brush = CreateSolidBrush(percent <= 15 ? RGB(245, 82, 82) : ACCENT);
+        FillRect(dc, &fill, brush);
+        DeleteObject(brush);
+    }
+}
+
+void PaintBar(HDC target) {
+    RECT client{};
+    GetClientRect(g_bar, &client);
+    int width = client.right - client.left;
+    if (width <= 0) return;
+    HDC buffer = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, width, BAR_HEIGHT);
+    HGDIOBJ oldBitmap = SelectObject(buffer, bitmap);
+    HBRUSH bg = CreateSolidBrush(BG);
+    FillRect(buffer, &client, bg);
+    DeleteObject(bg);
+
+    RECT brand{ 18, 0, 160, BAR_HEIGHT };
+    Label(buffer, L"MacosSur", brand, 14, TEXT, FW_SEMIBOLD);
+
+    BYTE percent = BatteryPercent();
+    int batteryX = width - 150;
+    DrawBattery(buffer, batteryX, BAR_HEIGHT / 2, percent);
+    wchar_t batteryText[24]{};
+    if (percent <= 100) swprintf_s(batteryText, L"%u%%", (unsigned)percent);
+    else wcscpy_s(batteryText, L"--%");
+    RECT batteryLabel{ batteryX + 34, 0, width - 76, BAR_HEIGHT };
+    HFONT font = CreateFontW(-12, 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Variable");
+    HGDIOBJ oldFont = SelectObject(buffer, font);
+    SetBkMode(buffer, TRANSPARENT);
+    SetTextColor(buffer, percent <= 100 && percent <= 15 ? RGB(255, 115, 115) : TEXT);
+    DrawTextW(buffer, batteryText, -1, &batteryLabel, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    SelectObject(buffer, oldFont);
+    DeleteObject(font);
+
+    RECT control{ width - 56, 5, width - 12, BAR_HEIGHT - 5 };
+    Rounded(buffer, control, 8, CARD);
+    for (int row = 0; row < 2; ++row)
+        for (int col = 0; col < 2; ++col) {
+            int cx = width - 41 + col * 8, cy = 12 + row * 8;
+            RECT dot{ cx, cy, cx + 4, cy + 4 };
+            HBRUSH dotBrush = CreateSolidBrush(TEXT);
+            FillRect(buffer, &dot, dotBrush);
+            DeleteObject(dotBrush);
+        }
+    HPEN divider = CreatePen(PS_SOLID, 1, RGB(58, 61, 69));
+    HGDIOBJ oldPen = SelectObject(buffer, divider);
+    MoveToEx(buffer, 0, BAR_HEIGHT - 1, nullptr); LineTo(buffer, width, BAR_HEIGHT - 1);
+    SelectObject(buffer, oldPen); DeleteObject(divider);
+
+    BitBlt(target, 0, 0, width, BAR_HEIGHT, buffer, 0, 0, SRCCOPY);
+    SelectObject(buffer, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(buffer);
 }
 
 void Paint(HDC target) {
@@ -143,11 +222,12 @@ void HidePanel() { ShowWindow(g_window, SW_HIDE); }
 
 void ShowPanel() {
     POINT cursor{}; GetCursorPos(&cursor);
-    HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    HMONITOR monitor = g_bar ? MonitorFromWindow(g_bar, MONITOR_DEFAULTTOPRIMARY) : MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
     MONITORINFO info{ sizeof(info) };
     GetMonitorInfoW(monitor, &info);
-    int x = info.rcWork.right - WIDTH - 12;
-    int y = info.rcWork.bottom - HEIGHT - 12;
+    int x = info.rcMonitor.right - WIDTH - 12;
+    int y = info.rcMonitor.top + BAR_HEIGHT + 6;
+    if (y + HEIGHT > info.rcWork.bottom - 8) y = info.rcWork.bottom - HEIGHT - 8;
     SetWindowPos(g_window, HWND_TOPMOST, x, y, WIDTH, HEIGHT, SWP_SHOWWINDOW);
     SetForegroundWindow(g_window);
 }
@@ -219,8 +299,35 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_CLOSE:
         HidePanel(); return 0;
     case WM_DESTROY:
+        if (g_bar) { DestroyWindow(g_bar); g_bar = nullptr; }
         Shell_NotifyIconW(NIM_DELETE, &g_tray);
         PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+LRESULT CALLBACK BarProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_CREATE:
+        SetTimer(window, 1, 30000, nullptr);
+        return 0;
+    case WM_TIMER:
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+    case WM_POWERBROADCAST:
+        if (wParam == PBT_APMPOWERSTATUSCHANGE || wParam == PBT_POWERSETTINGCHANGE) InvalidateRect(window, nullptr, FALSE);
+        return TRUE;
+    case WM_LBUTTONUP: {
+        POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        RECT client{}; GetClientRect(window, &client);
+        if (point.x >= client.right - 60) ShowPanel();
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps{}; HDC dc = BeginPaint(window, &ps); PaintBar(dc); EndPaint(window, &ps); return 0;
+    }
+    case WM_DESTROY:
+        KillTimer(window, 1); return 0;
     }
     return DefWindowProcW(window, message, wParam, lParam);
 }
@@ -236,10 +343,29 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     wc.lpszClassName = CLASS_NAME;
     if (!RegisterClassExW(&wc)) return 1;
 
+    WNDCLASSEXW barClass{ sizeof(barClass) };
+    barClass.lpfnWndProc = BarProc;
+    barClass.hInstance = instance;
+    barClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    barClass.lpszClassName = BAR_CLASS_NAME;
+    if (!RegisterClassExW(&barClass)) return 3;
+
     g_window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLASS_NAME, L"MacosSur Control Center",
         WS_POPUP, 0, 0, WIDTH, HEIGHT, nullptr, nullptr, instance, nullptr);
     if (!g_window) return 2;
     SetWindowRgn(g_window, CreateRoundRectRgn(0, 0, WIDTH + 1, HEIGHT + 1, 22, 22), TRUE);
+
+    HMONITOR primary = MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO monitorInfo{ sizeof(monitorInfo) };
+    GetMonitorInfoW(primary, &monitorInfo);
+    int barWidth = monitorInfo.rcMonitor.right - monitorInfo.rcMonitor.left;
+    g_bar = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+        BAR_CLASS_NAME, L"MacosSur Menu Bar", WS_POPUP,
+        monitorInfo.rcMonitor.left, monitorInfo.rcMonitor.top, barWidth, BAR_HEIGHT,
+        nullptr, nullptr, instance, nullptr);
+    if (!g_bar) { DestroyWindow(g_window); return 4; }
+    SetLayeredWindowAttributes(g_bar, 0, 242, LWA_ALPHA);
+    ShowWindow(g_bar, SW_SHOWNOACTIVATE);
     ShowPanel();
 
     MSG message{};
