@@ -24,7 +24,7 @@ MacosSur is an original Windows desktop shell, built from scratch with native Wi
 - Optionally enable Hot Corners for Mission Control, Spotlight, Launchpad, and Control Center.
 - Optionally enable a Dynamic Island-style clipboard pill with up to five recent text items held in memory.
 - Optionally tint native Windows app title bars to match the selected MacosSur appearance.
-- Browse a scrollable Apps grid with Windows equivalents for Activity Monitor, Force Quit, Contacts, Music, Photos, Reminders, Screenshot, Terminal, and Time Machine, alongside File Explorer, Edge, Notepad, Calculator, Settings, Paint, Task View, Touch Keyboard, Search, Widgets, Voice Typing, Quick Look, Stage Manager, Copilot, Calendar, Clock, and Weather.
+- Browse a scrollable Apps grid with Windows equivalents for Activity Monitor, Force Quit, Contacts, Music, Photos, Reminders, Screenshot, QuickTime Player, Terminal, and Time Machine, alongside File Explorer, Edge, Notepad, Calculator, Settings, Paint, Task View, Touch Keyboard, Search, Widgets, Voice Typing, Quick Look, Stage Manager, Copilot, Calendar, Clock, and Weather.
 - Use Stage Manager to view up to nine open Windows app windows and bring one forward.
 - Preview common image and text files in Quick Look, then open them in their Windows app.
 - Open the Apps grid from the Dock or the MacosSur menu bar label.

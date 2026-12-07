@@ -913,6 +913,7 @@ constexpr LauncherApp LAUNCHER_APPS[] = {
     { L"Photos", L"ms-photos:", L"https://photos.onedrive.com/" },
     { L"Reminders", L"ms-to-do:", L"https://to-do.live.com/tasks" },
     { L"Screenshot", L"ms-screenclip:", L"SnippingTool.exe" },
+    { L"QuickTime Player", L"wmplayer.exe", L"mswindowsmusic:" },
     { L"Terminal", L"wt.exe", L"powershell.exe" },
     { L"Time Machine", L"ms-settings:backup", L"control.exe" }
 };
