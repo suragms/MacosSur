@@ -3,7 +3,9 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <commdlg.h>
+#include <dwmapi.h>
 #include <gdiplus.h>
+#include <algorithm>
 #include <cwctype>
 #include <cstring>
 #include <vector>
@@ -54,8 +56,11 @@ bool g_dockTrackingMouse;
 bool g_glassTheme = true;
 bool g_hotCorners = false;
 bool g_cornerTriggered = false;
+bool g_windowTitleTheme = false;
 int g_activeCorner = -1;
 int g_themeIndex = 1;
+struct WindowTitleState { HWND hwnd; DWORD processId; BOOL dark; COLORREF caption, text; bool hasDark, hasCaption, hasText; };
+std::vector<WindowTitleState> g_originalWindowTitleStates;
 
 const Palette& Colors() {
     switch (g_themeIndex) {
@@ -295,6 +300,57 @@ void OpenTouchKeyboard() {
 void HidePanel() { ShowWindow(g_window, SW_HIDE); }
 void HandleHotCorners();
 
+void ApplyWindowTitleTheme(HWND hwnd) {
+    if (!IsWindow(hwnd)) return;
+    constexpr DWORD useDarkModeAttribute = 20;
+    constexpr DWORD captionColorAttribute = 35;
+    constexpr DWORD textColorAttribute = 36;
+    const DWORD pid = [] (HWND window) { DWORD value = 0; GetWindowThreadProcessId(window, &value); return value; }(hwnd);
+    auto state = std::find_if(g_originalWindowTitleStates.begin(), g_originalWindowTitleStates.end(),
+        [hwnd, pid](const WindowTitleState& value) { return value.hwnd == hwnd && value.processId == pid; });
+    if (g_windowTitleTheme) {
+        if (state == g_originalWindowTitleStates.end()) {
+            WindowTitleState original{}; original.hwnd = hwnd; original.processId = pid;
+            original.hasDark = SUCCEEDED(DwmGetWindowAttribute(hwnd, static_cast<DWMWINDOWATTRIBUTE>(useDarkModeAttribute), &original.dark, sizeof(original.dark)));
+            original.hasCaption = SUCCEEDED(DwmGetWindowAttribute(hwnd, static_cast<DWMWINDOWATTRIBUTE>(captionColorAttribute), &original.caption, sizeof(original.caption)));
+            original.hasText = SUCCEEDED(DwmGetWindowAttribute(hwnd, static_cast<DWMWINDOWATTRIBUTE>(textColorAttribute), &original.text, sizeof(original.text)));
+            g_originalWindowTitleStates.push_back(original);
+        }
+        const BOOL dark = g_themeIndex != 0;
+        const COLORREF caption = Colors().bg, text = Colors().text;
+        DwmSetWindowAttribute(hwnd, static_cast<DWMWINDOWATTRIBUTE>(useDarkModeAttribute), &dark, sizeof(dark));
+        DwmSetWindowAttribute(hwnd, static_cast<DWMWINDOWATTRIBUTE>(captionColorAttribute), &caption, sizeof(caption));
+        DwmSetWindowAttribute(hwnd, static_cast<DWMWINDOWATTRIBUTE>(textColorAttribute), &text, sizeof(text));
+    }
+    else if (state != g_originalWindowTitleStates.end()) {
+        if (state->hasDark) DwmSetWindowAttribute(hwnd, static_cast<DWMWINDOWATTRIBUTE>(useDarkModeAttribute), &state->dark, sizeof(state->dark));
+        if (state->hasCaption) DwmSetWindowAttribute(hwnd, static_cast<DWMWINDOWATTRIBUTE>(captionColorAttribute), &state->caption, sizeof(state->caption));
+        if (state->hasText) DwmSetWindowAttribute(hwnd, static_cast<DWMWINDOWATTRIBUTE>(textColorAttribute), &state->text, sizeof(state->text));
+        g_originalWindowTitleStates.erase(state);
+    }
+}
+
+BOOL CALLBACK ApplyTitleThemeToVisibleWindows(HWND hwnd, LPARAM) {
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    DWORD processId = 0; GetWindowThreadProcessId(hwnd, &processId);
+    if (processId == GetCurrentProcessId()) return TRUE;
+    if ((GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION) == 0) return TRUE;
+    ApplyWindowTitleTheme(hwnd);
+    return TRUE;
+}
+
+void RefreshWindowTitleTheme() {
+    if (g_windowTitleTheme) EnumWindows(ApplyTitleThemeToVisibleWindows, 0);
+    else {
+        while (!g_originalWindowTitleStates.empty()) {
+            HWND hwnd = g_originalWindowTitleStates.back().hwnd;
+            DWORD currentPid = 0; if (IsWindow(hwnd)) GetWindowThreadProcessId(hwnd, &currentPid);
+            if (IsWindow(hwnd) && currentPid == g_originalWindowTitleStates.back().processId) ApplyWindowTitleTheme(hwnd);
+            else g_originalWindowTitleStates.pop_back();
+        }
+    }
+}
+
 void ShowPanel() {
     POINT cursor{}; GetCursorPos(&cursor);
     HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
@@ -319,6 +375,7 @@ void ShowTrayMenu() {
     for (int i = 0; i < 4; ++i) AppendMenuW(themes, MF_STRING | (g_themeIndex == i ? MF_CHECKED : 0), 10 + i, themeNames[i]);
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(themes), L"Appearance");
     AppendMenuW(menu, MF_STRING | (g_hotCorners ? MF_CHECKED : 0), 4, L"Enable Hot Corners");
+    AppendMenuW(menu, MF_STRING | (g_windowTitleTheme ? MF_CHECKED : 0), 5, L"Theme window title bars");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 2, L"Exit MacosSur");
     POINT point{}; GetCursorPos(&point);
@@ -327,6 +384,7 @@ void ShowTrayMenu() {
     DestroyMenu(menu);
     if (command == 1) ShowPanel();
     else if (command == 4) { g_hotCorners = !g_hotCorners; g_activeCorner = -1; g_cornerTriggered = false; }
+    else if (command == 5) { g_windowTitleTheme = !g_windowTitleTheme; RefreshWindowTitleTheme(); }
     else if (command >= 10 && command <= 13) {
         g_themeIndex = static_cast<int>(command - 10);
         g_glassTheme = g_themeIndex == 1;
@@ -338,6 +396,7 @@ void ShowTrayMenu() {
             g_searchEditBrush = CreateSolidBrush(Colors().card);
             InvalidateRect(g_searchEdit, nullptr, TRUE);
         }
+        if (g_windowTitleTheme) RefreshWindowTitleTheme();
     }
     else if (command == 2) DestroyWindow(g_window);
 }
@@ -802,6 +861,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     switch (message) {
     case WM_CREATE:
         SetTimer(window, 2, 180, nullptr);
+        SetTimer(window, 3, 2000, nullptr);
         SetLayeredWindowAttributes(window, 0, Colors().opacity, LWA_ALPHA);
         g_tray.cbSize = sizeof(g_tray);
         g_tray.hWnd = window;
@@ -816,6 +876,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     case WM_TIMER:
         if (wParam == 2) HandleHotCorners();
+        else if (wParam == 3 && g_windowTitleTheme) RefreshWindowTitleTheme();
         return 0;
     case WM_TRAY:
         if (LOWORD(lParam) == WM_LBUTTONUP || LOWORD(lParam) == WM_LBUTTONDBLCLK) TogglePanel();
@@ -853,6 +914,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         HidePanel(); return 0;
     case WM_DESTROY:
         KillTimer(window, 2);
+        KillTimer(window, 3);
+        if (g_windowTitleTheme) { g_windowTitleTheme = false; RefreshWindowTitleTheme(); }
         if (g_searchWindow) DestroyWindow(g_searchWindow);
         if (g_previewWindow) DestroyWindow(g_previewWindow);
         if (g_bar) { DestroyWindow(g_bar); g_bar = nullptr; }
