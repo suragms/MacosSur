@@ -111,6 +111,7 @@ std::wstring g_finderPath;
 int g_finderScroll = 0;
 int g_finderSelected = -1;
 int g_finderHover = -1;
+bool g_finderRenaming = false;
 
 const Palette& Colors() {
     switch (g_themeIndex) {
@@ -1707,6 +1708,7 @@ void PaintFinder(HDC target) {
     CenterLabel(buffer, L"×", close, 22, Colors().secondary);
     RECT back{ 18, 52, 56, 86 }; Rounded(buffer, back, 9, Colors().card); CenterLabel(buffer, L"‹", back, 24, Colors().text);
     RECT up{ 62, 52, 100, 86 }; Rounded(buffer, up, 9, Colors().card); CenterLabel(buffer, L"↑", up, 18, Colors().text);
+    RECT newFolder{ 104, 52, 202, 86 }; Rounded(buffer, newFolder, 9, Colors().card); CenterLabel(buffer, L"+ New Folder", newFolder, 11, Colors().text, FW_SEMIBOLD);
     RECT sidebar{ 12, 96, 190, FINDER_HEIGHT - 42 }; Rounded(buffer, sidebar, 12, Colors().card);
     const wchar_t* locations[] = { L"Home", L"Desktop", L"Documents", L"Downloads", L"Pictures", L"Music" };
     const KNOWNFOLDERID* ids[] = { &FOLDERID_Profile, &FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Downloads, &FOLDERID_Pictures, &FOLDERID_Music };
@@ -1785,6 +1787,57 @@ int FinderEntryAtPoint(POINT point) {
     return index >= 0 && index < static_cast<int>(g_finderEntries.size()) ? index : -1;
 }
 
+void BeginFinderRename() {
+    if (!g_finderAddress || g_finderSelected < 0 || g_finderSelected >= static_cast<int>(g_finderEntries.size())) return;
+    g_finderRenaming = true;
+    SetWindowTextW(g_finderAddress, g_finderEntries[g_finderSelected].name.c_str());
+    SetFocus(g_finderAddress);
+    SendMessageW(g_finderAddress, EM_SETSEL, 0, -1);
+}
+
+void CommitFinderRename(const std::wstring& name) {
+    if (!g_finderRenaming || g_finderSelected < 0 || g_finderSelected >= static_cast<int>(g_finderEntries.size())) return;
+    const FinderEntry entry = g_finderEntries[g_finderSelected];
+    g_finderRenaming = false;
+    if (name.empty() || name == L"." || name == L".." || name.find_first_of(L"<>:\"/\\|?*") != std::wstring::npos || name.back() == L'.' || name.back() == L' ') {
+        MessageBoxW(g_finderWindow, L"Choose a valid file or folder name.", L"Rename", MB_OK | MB_ICONWARNING);
+        SetWindowTextW(g_finderAddress, g_finderPath.c_str()); SetFocus(g_finderWindow); return;
+    }
+    const std::wstring destination = g_finderPath + (g_finderPath.back() == L'\\' ? L"" : L"\\") + name;
+    if (_wcsicmp(destination.c_str(), entry.path.c_str()) == 0) {
+        SetWindowTextW(g_finderAddress, g_finderPath.c_str()); SetFocus(g_finderWindow); return;
+    }
+    if (GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        MessageBoxW(g_finderWindow, L"An item with that name already exists in this folder.", L"Rename", MB_OK | MB_ICONWARNING);
+        SetWindowTextW(g_finderAddress, g_finderPath.c_str()); SetFocus(g_finderWindow); return;
+    }
+    if (!MoveFileW(entry.path.c_str(), destination.c_str())) {
+        MessageBoxW(g_finderWindow, L"Windows could not rename this item. Check that it is not open and that you have permission to change it.", L"Rename", MB_OK | MB_ICONERROR);
+    }
+    NavigateFinder(g_finderPath, false);
+    SetFocus(g_finderWindow);
+}
+
+void FinderCreateFolder() {
+    if (g_finderPath.empty()) return;
+    std::wstring name = L"New Folder";
+    for (int suffix = 2; suffix < 1000; ++suffix) {
+        const std::wstring path = g_finderPath + (g_finderPath.back() == L'\\' ? L"" : L"\\") + name;
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            if (!CreateDirectoryW(path.c_str(), nullptr)) {
+                MessageBoxW(g_finderWindow, L"Windows could not create a folder here.", L"New Folder", MB_OK | MB_ICONERROR);
+                return;
+            }
+            NavigateFinder(g_finderPath, false);
+            for (int i = 0; i < static_cast<int>(g_finderEntries.size()); ++i) if (g_finderEntries[i].name == name) { g_finderSelected = i; break; }
+            InvalidateRect(g_finderWindow, nullptr, FALSE);
+            BeginFinderRename();
+            return;
+        }
+        wchar_t text[32]{}; swprintf_s(text, L"New Folder (%d)", suffix); name = text;
+    }
+}
+
 void ShowFinderContextMenu(HWND window, int index, POINT clientPoint) {
     if (index < 0 || index >= static_cast<int>(g_finderEntries.size())) return;
     g_finderSelected = index; InvalidateRect(window, nullptr, FALSE);
@@ -1794,8 +1847,9 @@ void ShowFinderContextMenu(HWND window, int index, POINT clientPoint) {
     if (!entry.directory) AppendMenuW(menu, MF_STRING, 2, L"Quick Look");
     AppendMenuW(menu, MF_STRING, 3, L"Copy Path");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 4, L"Move to Recycle Bin");
-    AppendMenuW(menu, MF_STRING, 5, L"Properties");
+    AppendMenuW(menu, MF_STRING, 4, L"Rename");
+    AppendMenuW(menu, MF_STRING, 5, L"Move to Recycle Bin");
+    AppendMenuW(menu, MF_STRING, 6, L"Properties");
     ClientToScreen(window, &clientPoint);
     SetForegroundWindow(window);
     const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, clientPoint.x, clientPoint.y, 0, window, nullptr);
@@ -1803,8 +1857,9 @@ void ShowFinderContextMenu(HWND window, int index, POINT clientPoint) {
     if (command == 1) FinderOpenEntry(index);
     else if (command == 2 && !entry.directory) OpenQuickLookForPath(entry.path);
     else if (command == 3) SetClipboardText(entry.path);
-    else if (command == 4) FinderMoveEntryToTrash(window, index);
-    else if (command == 5) ShellExecuteW(nullptr, L"properties", entry.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    else if (command == 4) BeginFinderRename();
+    else if (command == 5) FinderMoveEntryToTrash(window, index);
+    else if (command == 6) ShellExecuteW(nullptr, L"properties", entry.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 LRESULT CALLBACK FinderEditProc(HWND edit, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -1843,10 +1898,11 @@ LRESULT CALLBACK FinderProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_LBUTTONUP: {
         POINT p{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         RECT close{ FINDER_WIDTH - 46, 10, FINDER_WIDTH - 16, 42 };
-        RECT back{ 18, 52, 56, 86 }, up{ 62, 52, 100, 86 };
+        RECT back{ 18, 52, 56, 86 }, up{ 62, 52, 100, 86 }, newFolder{ 104, 52, 202, 86 };
         if (PtInRect(&close, p)) { ShowWindow(window, SW_HIDE); return 0; }
         if (PtInRect(&back, p) && g_finderHistoryIndex > 0) { --g_finderHistoryIndex; NavigateFinder(g_finderHistory[g_finderHistoryIndex], false); return 0; }
         if (PtInRect(&up, p)) { FinderGoUp(); return 0; }
+        if (PtInRect(&newFolder, p)) { FinderCreateFolder(); return 0; }
         for (int i = 0; i < 6; ++i) {
             RECT item{ 20, 108 + i * 40, 182, 142 + i * 40 };
             if (PtInRect(&item, p)) {
@@ -1871,21 +1927,27 @@ LRESULT CALLBACK FinderProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     }
     case WM_COMMAND:
-        if (LOWORD(wParam) == 1 && HIWORD(wParam) == EN_KILLFOCUS) SetWindowTextW(g_finderAddress, g_finderPath.c_str());
+        if (LOWORD(wParam) == 1 && HIWORD(wParam) == EN_KILLFOCUS) {
+            g_finderRenaming = false; SetWindowTextW(g_finderAddress, g_finderPath.c_str());
+        }
         return 0;
     case WM_APP + 3:
         if (wParam == VK_RETURN) {
             int length = GetWindowTextLengthW(g_finderAddress);
             std::wstring path(static_cast<size_t>(length) + 1, L'\0');
             GetWindowTextW(g_finderAddress, &path[0], length + 1); path.resize(length);
-            NavigateFinder(path);
+            if (g_finderRenaming) CommitFinderRename(path);
+            else NavigateFinder(path);
         }
-        else if (wParam == VK_ESCAPE) SetWindowTextW(g_finderAddress, g_finderPath.c_str());
+        else if (wParam == VK_ESCAPE) {
+            g_finderRenaming = false; SetWindowTextW(g_finderAddress, g_finderPath.c_str()); SetFocus(window);
+        }
         return 0;
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE) ShowWindow(window, SW_HIDE);
         else if (wParam == VK_F5) NavigateFinder(g_finderPath, false);
         else if (wParam == VK_BACK) FinderGoUp();
+        else if (wParam == VK_F2) BeginFinderRename();
         else if (wParam == VK_SPACE && g_finderSelected >= 0 && g_finderSelected < static_cast<int>(g_finderEntries.size()) && !g_finderEntries[g_finderSelected].directory)
             OpenQuickLookForPath(g_finderEntries[g_finderSelected].path);
         return 0;
