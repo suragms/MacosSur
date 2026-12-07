@@ -21,6 +21,7 @@ constexpr wchar_t SEARCH_CLASS_NAME[] = L"MacosSur.Spotlight";
 constexpr wchar_t PREVIEW_CLASS_NAME[] = L"MacosSur.QuickLook";
 constexpr wchar_t STAGE_CLASS_NAME[] = L"MacosSur.StageManager";
 constexpr wchar_t FINDER_CLASS_NAME[] = L"MacosSur.Finder";
+constexpr wchar_t FORCEQUIT_CLASS_NAME[] = L"MacosSur.ForceQuit";
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT TRAY_ID = 1;
 constexpr UINT HOTKEY_SPOTLIGHT = 0x4D53;
@@ -42,6 +43,8 @@ constexpr int PREVIEW_WIDTH = 760;
 constexpr int PREVIEW_HEIGHT = 560;
 constexpr int STAGE_WIDTH = 360;
 constexpr int STAGE_HEIGHT = 600;
+constexpr int FORCEQUIT_WIDTH = 520;
+constexpr int FORCEQUIT_HEIGHT = 560;
 constexpr int FINDER_WIDTH = 940;
 constexpr int FINDER_HEIGHT = 640;
 constexpr int APP_MENU_MAX = 8;
@@ -57,6 +60,7 @@ enum Action { None, TouchKeyboard, LockScreen, Network, Bluetooth, Display, Soun
 enum DockAction { Finder, Browser, Notes, ControlCenter, Launchpad, Downloads, Trash };
 HWND g_window;
 HWND g_bar, g_dock, g_launcher, g_searchWindow, g_searchEdit, g_searchHint, g_previewWindow, g_stageWindow, g_finderWindow, g_finderAddress;
+HWND g_forceQuitWindow;
 HWND g_activeApp;
 HWINEVENTHOOK g_foregroundHook;
 RECT g_appMenuRects[APP_MENU_MAX]{};
@@ -94,6 +98,11 @@ std::wstring g_configPath;
 struct StageEntry { HWND hwnd; std::wstring title, app; };
 std::vector<StageEntry> g_stageEntries;
 int g_stageHover = -1;
+struct ForceQuitEntry { HWND hwnd; DWORD processId; std::wstring processName, title; };
+std::vector<ForceQuitEntry> g_forceQuitEntries;
+int g_forceQuitSelected = -1;
+int g_forceQuitScroll = 0;
+int g_forceQuitHover = -1;
 struct FinderEntry { std::wstring name, path; bool directory; ULONGLONG size; FILETIME modified; };
 std::vector<FinderEntry> g_finderEntries;
 std::vector<std::wstring> g_finderHistory;
@@ -923,6 +932,7 @@ int LauncherMaxScroll() {
 void OpenSpotlight();
 void OpenQuickLook();
 void OpenStageManager();
+void OpenForceQuit();
 
 void SendWindowsShortcut(WORD key) {
     INPUT keys[4]{};
@@ -961,6 +971,7 @@ void LaunchApp(int index) {
     else if (index == 11) SendWindowsShortcut('H');
     else if (index == 12) OpenQuickLook();
     else if (index == 13) OpenStageManager();
+    else if (index == 20) OpenForceQuit();
     else if (index >= 0 && index < LAUNCHER_APP_COUNT && LAUNCHER_APPS[index].command) {
         HINSTANCE result = ShellExecuteW(nullptr, L"open", LAUNCHER_APPS[index].command, nullptr, nullptr, SW_SHOWNORMAL);
         if ((INT_PTR)result <= 32 && LAUNCHER_APPS[index].fallback)
@@ -1405,6 +1416,229 @@ void OpenStageManager() {
     if (g_stageWindow) {
         SetLayeredWindowAttributes(g_stageWindow, 0, Colors().opacity, LWA_ALPHA);
         InvalidateRect(g_stageWindow, nullptr, TRUE); ShowWindow(g_stageWindow, SW_SHOWNORMAL); SetForegroundWindow(g_stageWindow);
+    }
+}
+
+bool IsCurrentUserProcess(DWORD processId) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (!process) return false;
+    HANDLE targetToken = nullptr, currentToken = nullptr;
+    bool sameUser = false;
+    if (OpenProcessToken(process, TOKEN_QUERY, &targetToken) && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &currentToken)) {
+        DWORD targetSize = 0, currentSize = 0;
+        GetTokenInformation(targetToken, TokenUser, nullptr, 0, &targetSize);
+        GetTokenInformation(currentToken, TokenUser, nullptr, 0, &currentSize);
+        if (targetSize && currentSize) {
+            std::vector<BYTE> targetData(targetSize), currentData(currentSize);
+            if (GetTokenInformation(targetToken, TokenUser, targetData.data(), targetSize, &targetSize) &&
+                GetTokenInformation(currentToken, TokenUser, currentData.data(), currentSize, &currentSize)) {
+                const TOKEN_USER* targetUser = reinterpret_cast<const TOKEN_USER*>(targetData.data());
+                const TOKEN_USER* currentUser = reinterpret_cast<const TOKEN_USER*>(currentData.data());
+                sameUser = EqualSid(targetUser->User.Sid, currentUser->User.Sid) != FALSE;
+            }
+        }
+    }
+    if (targetToken) CloseHandle(targetToken);
+    if (currentToken) CloseHandle(currentToken);
+    CloseHandle(process);
+    return sameUser;
+}
+
+bool ForceQuitProcessName(DWORD processId, std::wstring& name) {
+    if (!IsCurrentUserProcess(processId)) return false;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (!process) return false;
+    wchar_t path[MAX_PATH]{}; DWORD length = MAX_PATH;
+    const bool readPath = QueryFullProcessImageNameW(process, 0, path, &length) != FALSE;
+    CloseHandle(process);
+    if (!readPath) return false;
+    const wchar_t* base = wcsrchr(path, L'\\');
+    name = base ? base + 1 : path;
+    const wchar_t* protectedProcesses[] = {
+        L"explorer.exe", L"ApplicationFrameHost.exe", L"StartMenuExperienceHost.exe",
+        L"ShellExperienceHost.exe", L"SearchHost.exe", L"TextInputHost.exe",
+        L"LockApp.exe", L"sihost.exe", L"dwm.exe", L"ctfmon.exe", L"RuntimeBroker.exe"
+    };
+    for (const wchar_t* protectedName : protectedProcesses) if (_wcsicmp(name.c_str(), protectedName) == 0) return false;
+    return true;
+}
+
+BOOL CALLBACK CollectForceQuitWindows(HWND hwnd, LPARAM) {
+    if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER)) return TRUE;
+    if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+    DWORD processId = 0; GetWindowThreadProcessId(hwnd, &processId);
+    if (!processId || processId == GetCurrentProcessId()) return TRUE;
+    wchar_t title[512]{};
+    if (!GetWindowTextW(hwnd, title, _countof(title)) || !title[0]) return TRUE;
+    wchar_t className[128]{}; GetClassNameW(hwnd, className, _countof(className));
+    if (wcscmp(className, L"Progman") == 0 || wcscmp(className, L"Shell_TrayWnd") == 0 || wcscmp(className, L"WorkerW") == 0) return TRUE;
+    if (std::find_if(g_forceQuitEntries.begin(), g_forceQuitEntries.end(), [processId](const ForceQuitEntry& item) { return item.processId == processId; }) != g_forceQuitEntries.end()) return TRUE;
+    std::wstring processName;
+    if (!ForceQuitProcessName(processId, processName)) return TRUE;
+    g_forceQuitEntries.push_back({ hwnd, processId, processName, title });
+    return g_forceQuitEntries.size() < 64;
+}
+
+int ForceQuitMaxScroll() { return max(0, static_cast<int>(g_forceQuitEntries.size()) - 8); }
+
+void RefreshForceQuitEntries() {
+    HWND selectedWindow = g_forceQuitSelected >= 0 && g_forceQuitSelected < static_cast<int>(g_forceQuitEntries.size())
+        ? g_forceQuitEntries[g_forceQuitSelected].hwnd : nullptr;
+    g_forceQuitEntries.clear();
+    EnumWindows(CollectForceQuitWindows, 0);
+    std::sort(g_forceQuitEntries.begin(), g_forceQuitEntries.end(), [](const ForceQuitEntry& left, const ForceQuitEntry& right) {
+        return _wcsicmp(left.title.c_str(), right.title.c_str()) < 0;
+    });
+    g_forceQuitSelected = -1;
+    for (int i = 0; i < static_cast<int>(g_forceQuitEntries.size()); ++i)
+        if (g_forceQuitEntries[i].hwnd == selectedWindow) { g_forceQuitSelected = i; break; }
+    g_forceQuitScroll = min(g_forceQuitScroll, ForceQuitMaxScroll());
+    g_forceQuitHover = -1;
+    if (g_forceQuitWindow) InvalidateRect(g_forceQuitWindow, nullptr, FALSE);
+}
+
+RECT ForceQuitRow(int visibleIndex) {
+    const int top = 82 + visibleIndex * 42;
+    return RECT{ 20, top, FORCEQUIT_WIDTH - 20, top + 36 };
+}
+
+RECT ForceQuitCloseButton() { return RECT{ 22, FORCEQUIT_HEIGHT - 82, 250, FORCEQUIT_HEIGHT - 38 }; }
+RECT ForceQuitEndButton() { return RECT{ 270, FORCEQUIT_HEIGHT - 82, FORCEQUIT_WIDTH - 22, FORCEQUIT_HEIGHT - 38 }; }
+
+void PaintForceQuit(HDC target) {
+    RECT client{ 0, 0, FORCEQUIT_WIDTH, FORCEQUIT_HEIGHT };
+    HDC buffer = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, client.right, client.bottom);
+    HGDIOBJ oldBitmap = SelectObject(buffer, bitmap);
+    HBRUSH bg = CreateSolidBrush(Colors().bg); FillRect(buffer, &client, bg); DeleteObject(bg);
+    RECT heading{ 24, 16, FORCEQUIT_WIDTH - 52, 49 };
+    Label(buffer, L"Force Quit Applications", heading, 20, Colors().text, FW_SEMIBOLD);
+    RECT close{ FORCEQUIT_WIDTH - 42, 14, FORCEQUIT_WIDTH - 14, 42 };
+    CenterLabel(buffer, L"×", close, 22, Colors().secondary);
+    RECT caption{ 26, 48, FORCEQUIT_WIDTH - 24, 72 };
+    Label(buffer, L"Visible apps running as your Windows account", caption, 12, Colors().secondary);
+    const int first = g_forceQuitScroll;
+    const int last = min(static_cast<int>(g_forceQuitEntries.size()), first + 8);
+    if (g_forceQuitEntries.empty()) {
+        RECT empty{ 26, 100, FORCEQUIT_WIDTH - 24, 150 };
+        Label(buffer, L"No eligible apps are open", empty, 14, Colors().secondary);
+    }
+    for (int index = first; index < last; ++index) {
+        const int visible = index - first;
+        const ForceQuitEntry& entry = g_forceQuitEntries[index];
+        RECT row = ForceQuitRow(visible);
+        const bool selected = index == g_forceQuitSelected;
+        Rounded(buffer, row, 9, selected ? Colors().accent : g_forceQuitHover == index ? Colors().hover : Colors().card);
+        RECT app{ row.left + 12, row.top + 2, row.right - 10, row.top + 18 };
+        RECT title{ row.left + 12, row.top + 18, row.right - 10, row.bottom - 2 };
+        Label(buffer, entry.processName.c_str(), app, 10, selected ? Colors().text : Colors().secondary, FW_MEDIUM);
+        Label(buffer, entry.title.c_str(), title, 12, Colors().text, FW_SEMIBOLD);
+    }
+    RECT quit = ForceQuitCloseButton(), force = ForceQuitEndButton();
+    Rounded(buffer, quit, 10, g_forceQuitSelected >= 0 ? Colors().card : Colors().hover);
+    Rounded(buffer, force, 10, g_forceQuitSelected >= 0 ? RGB(200, 61, 68) : Colors().hover);
+    CenterLabel(buffer, L"Close normally", quit, 13, Colors().text, FW_SEMIBOLD);
+    CenterLabel(buffer, L"Force Quit", force, 13, Colors().text, FW_SEMIBOLD);
+    RECT footer{ 22, FORCEQUIT_HEIGHT - 30, FORCEQUIT_WIDTH - 22, FORCEQUIT_HEIGHT - 8 };
+    Label(buffer, L"Force Quit can discard unsaved work  ·  Esc to close", footer, 10, Colors().secondary);
+    BitBlt(target, 0, 0, client.right, client.bottom, buffer, 0, 0, SRCCOPY);
+    SelectObject(buffer, oldBitmap); DeleteObject(bitmap); DeleteDC(buffer);
+}
+
+void CloseSelectedForceQuitApp() {
+    if (g_forceQuitSelected < 0 || g_forceQuitSelected >= static_cast<int>(g_forceQuitEntries.size())) return;
+    const ForceQuitEntry entry = g_forceQuitEntries[g_forceQuitSelected];
+    if (IsWindow(entry.hwnd)) PostMessageW(entry.hwnd, WM_CLOSE, 0, 0);
+    SetTimer(g_forceQuitWindow, 2, 450, nullptr);
+}
+
+void EndSelectedForceQuitApp() {
+    if (g_forceQuitSelected < 0 || g_forceQuitSelected >= static_cast<int>(g_forceQuitEntries.size())) return;
+    const ForceQuitEntry entry = g_forceQuitEntries[g_forceQuitSelected];
+    std::wstring prompt = L"Force quit " + entry.processName + L"? Unsaved work may be lost.";
+    if (MessageBoxW(g_forceQuitWindow, prompt.c_str(), L"Confirm Force Quit", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+    DWORD currentProcessId = 0;
+    GetWindowThreadProcessId(entry.hwnd, &currentProcessId);
+    if (currentProcessId != entry.processId || !IsCurrentUserProcess(entry.processId)) { RefreshForceQuitEntries(); return; }
+    HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, entry.processId);
+    if (!process || !TerminateProcess(process, 1)) {
+        if (process) CloseHandle(process);
+        MessageBoxW(g_forceQuitWindow, L"Windows could not stop this app. It may have exited already or require administrator access.", L"MacosSur", MB_OK | MB_ICONERROR);
+        RefreshForceQuitEntries();
+        return;
+    }
+    WaitForSingleObject(process, 1200);
+    CloseHandle(process);
+    RefreshForceQuitEntries();
+}
+
+LRESULT CALLBACK ForceQuitProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_CREATE: SetTimer(window, 1, 2000, nullptr); RefreshForceQuitEntries(); return 0;
+    case WM_TIMER:
+        if (wParam == 1) RefreshForceQuitEntries();
+        else if (wParam == 2) { KillTimer(window, 2); RefreshForceQuitEntries(); }
+        return 0;
+    case WM_MOUSEMOVE: {
+        POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) }; int hover = -1;
+        for (int visible = 0; visible < 8; ++visible) {
+            const int index = g_forceQuitScroll + visible;
+            if (index >= static_cast<int>(g_forceQuitEntries.size())) break;
+            RECT row = ForceQuitRow(visible);
+            if (PtInRect(&row, point)) hover = index;
+        }
+        if (hover != g_forceQuitHover) { g_forceQuitHover = hover; InvalidateRect(window, nullptr, FALSE); }
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        const int next = max(0, min(ForceQuitMaxScroll(), g_forceQuitScroll + (GET_WHEEL_DELTA_WPARAM(wParam) < 0 ? 2 : -2)));
+        if (next != g_forceQuitScroll) { g_forceQuitScroll = next; g_forceQuitHover = -1; InvalidateRect(window, nullptr, FALSE); }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        RECT close{ FORCEQUIT_WIDTH - 42, 14, FORCEQUIT_WIDTH - 14, 42 };
+        if (PtInRect(&close, point)) { ShowWindow(window, SW_HIDE); return 0; }
+        for (int visible = 0; visible < 8; ++visible) {
+            const int index = g_forceQuitScroll + visible;
+            if (index >= static_cast<int>(g_forceQuitEntries.size())) break;
+            RECT row = ForceQuitRow(visible);
+            if (PtInRect(&row, point)) { g_forceQuitSelected = index; InvalidateRect(window, nullptr, FALSE); return 0; }
+        }
+        RECT closeButton = ForceQuitCloseButton(), forceButton = ForceQuitEndButton();
+        if (PtInRect(&closeButton, point)) CloseSelectedForceQuitApp();
+        else if (PtInRect(&forceButton, point)) EndSelectedForceQuitApp();
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) ShowWindow(window, SW_HIDE);
+        else if (wParam == VK_UP && g_forceQuitSelected > 0) { --g_forceQuitSelected; if (g_forceQuitSelected < g_forceQuitScroll) g_forceQuitScroll = g_forceQuitSelected; InvalidateRect(window, nullptr, FALSE); }
+        else if (wParam == VK_DOWN && g_forceQuitSelected + 1 < static_cast<int>(g_forceQuitEntries.size())) { ++g_forceQuitSelected; if (g_forceQuitSelected >= g_forceQuitScroll + 8) ++g_forceQuitScroll; InvalidateRect(window, nullptr, FALSE); }
+        else if (wParam == VK_RETURN) CloseSelectedForceQuitApp();
+        return 0;
+    case WM_PAINT: { PAINTSTRUCT ps{}; HDC dc = BeginPaint(window, &ps); PaintForceQuit(dc); EndPaint(window, &ps); return 0; }
+    case WM_CLOSE: ShowWindow(window, SW_HIDE); return 0;
+    case WM_DESTROY: KillTimer(window, 1); KillTimer(window, 2); g_forceQuitWindow = nullptr; g_forceQuitEntries.clear(); return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+void OpenForceQuit() {
+    RefreshForceQuitEntries();
+    if (!g_forceQuitWindow || !IsWindow(g_forceQuitWindow)) {
+        HMONITOR monitor = MonitorFromWindow(g_bar, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO info{ sizeof(info) }; GetMonitorInfoW(monitor, &info);
+        const int x = info.rcMonitor.left + ((info.rcMonitor.right - info.rcMonitor.left) - FORCEQUIT_WIDTH) / 2;
+        const int y = info.rcMonitor.top + ((info.rcMonitor.bottom - info.rcMonitor.top) - FORCEQUIT_HEIGHT) / 2;
+        g_forceQuitWindow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, FORCEQUIT_CLASS_NAME,
+            L"MacosSur Force Quit", WS_POPUP, x, y, FORCEQUIT_WIDTH, FORCEQUIT_HEIGHT,
+            nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (g_forceQuitWindow) SetWindowRgn(g_forceQuitWindow, CreateRoundRectRgn(0, 0, FORCEQUIT_WIDTH + 1, FORCEQUIT_HEIGHT + 1, 18, 18), TRUE);
+    }
+    if (g_forceQuitWindow) {
+        SetLayeredWindowAttributes(g_forceQuitWindow, 0, Colors().opacity, LWA_ALPHA);
+        RefreshForceQuitEntries(); InvalidateRect(g_forceQuitWindow, nullptr, TRUE);
+        ShowWindow(g_forceQuitWindow, SW_SHOWNORMAL); SetForegroundWindow(g_forceQuitWindow);
     }
 }
 
@@ -1868,6 +2102,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (g_searchWindow) DestroyWindow(g_searchWindow);
         if (g_previewWindow) DestroyWindow(g_previewWindow);
         if (g_stageWindow) DestroyWindow(g_stageWindow);
+        if (g_forceQuitWindow) DestroyWindow(g_forceQuitWindow);
         if (g_finderWindow) DestroyWindow(g_finderWindow);
         if (g_bar) { DestroyWindow(g_bar); g_bar = nullptr; }
         if (g_dock) { DestroyWindow(g_dock); g_dock = nullptr; }
@@ -1912,6 +2147,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     WNDCLASSEXW finderClass{ sizeof(finderClass) };
     finderClass.style = CS_DBLCLKS; finderClass.lpfnWndProc = FinderProc; finderClass.hInstance = instance; finderClass.hCursor = LoadCursorW(nullptr, IDC_ARROW); finderClass.lpszClassName = FINDER_CLASS_NAME;
     if (!RegisterClassExW(&finderClass)) return 11;
+    WNDCLASSEXW forceQuitClass{ sizeof(forceQuitClass) };
+    forceQuitClass.lpfnWndProc = ForceQuitProc; forceQuitClass.hInstance = instance; forceQuitClass.hCursor = LoadCursorW(nullptr, IDC_ARROW); forceQuitClass.lpszClassName = FORCEQUIT_CLASS_NAME;
+    if (!RegisterClassExW(&forceQuitClass)) return 12;
 
     HWND initialForeground = GetForegroundWindow();
     DWORD foregroundPid = 0; if (initialForeground) GetWindowThreadProcessId(initialForeground, &foregroundPid);
