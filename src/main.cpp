@@ -27,6 +27,8 @@ constexpr int HEIGHT = 480;
 constexpr int BAR_HEIGHT = 32;
 constexpr int DOCK_WIDTH = 690;
 constexpr int DOCK_HEIGHT = 78;
+constexpr int DOCK_VERTICAL_WIDTH = 86;
+constexpr int DOCK_VERTICAL_HEIGHT = 480;
 constexpr int LAUNCHER_WIDTH = 640;
 constexpr int LAUNCHER_HEIGHT = 580;
 constexpr int SEARCH_WIDTH = 620;
@@ -61,6 +63,7 @@ std::wstring g_previewText;
 NOTIFYICONDATAW g_tray{};
 Action g_hover = None;
 int g_dockHover = -1;
+int g_dockPosition = 0;
 int g_launcherHover = -1;
 bool g_trackingMouse;
 bool g_dockTrackingMouse;
@@ -382,8 +385,29 @@ void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWO
 }
 
 RECT DockButton(int index) {
+    if (g_dockPosition != 0) {
+        const int top = 6 + index * 68;
+        return RECT{ 15, top, 71, top + 60 };
+    }
     const int left = 30 + index * 92;
     return RECT{ left, 8, left + 56, 68 };
+}
+
+int DockWidth() { return g_dockPosition == 0 ? DOCK_WIDTH : DOCK_VERTICAL_WIDTH; }
+int DockHeight() { return g_dockPosition == 0 ? DOCK_HEIGHT : DOCK_VERTICAL_HEIGHT; }
+
+void PlaceDock() {
+    if (!g_dock) return;
+    HMONITOR monitor = MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO info{ sizeof(info) }; GetMonitorInfoW(monitor, &info);
+    const int width = DockWidth(), height = DockHeight();
+    int x = info.rcMonitor.left + ((info.rcMonitor.right - info.rcMonitor.left) - width) / 2;
+    int y = info.rcWork.bottom - height - 8;
+    if (g_dockPosition == 1) { x = info.rcWork.left + 8; y = info.rcWork.top + ((info.rcWork.bottom - info.rcWork.top) - height) / 2; }
+    else if (g_dockPosition == 2) { x = info.rcWork.right - width - 8; y = info.rcWork.top + ((info.rcWork.bottom - info.rcWork.top) - height) / 2; }
+    SetWindowPos(g_dock, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowRgn(g_dock, CreateRoundRectRgn(0, 0, width + 1, height + 1, 26, 26), TRUE);
+    InvalidateRect(g_dock, nullptr, FALSE);
 }
 
 std::vector<std::wstring> RunningProcessNames() {
@@ -449,11 +473,11 @@ void OpenDockAction(int index);
 void PaintDock(HDC target) {
     RECT client{}; GetClientRect(g_dock, &client);
     HDC buffer = CreateCompatibleDC(target);
-    HBITMAP bitmap = CreateCompatibleBitmap(target, DOCK_WIDTH, DOCK_HEIGHT);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, client.right, client.bottom);
     HGDIOBJ oldBitmap = SelectObject(buffer, bitmap);
     HBRUSH clear = CreateSolidBrush(RGB(0, 0, 0));
     FillRect(buffer, &client, clear); DeleteObject(clear);
-    Rounded(buffer, RECT{ 4, 3, DOCK_WIDTH - 4, DOCK_HEIGHT - 3 }, 24, Colors().bg);
+    Rounded(buffer, RECT{ 4, 3, client.right - 4, client.bottom - 3 }, 24, Colors().bg);
     const wchar_t* names[] = { L"Files", L"Web", L"Notes", L"Control", L"Apps", L"Downloads", L"Trash" };
     const wchar_t* marks[] = { L"F", L"W", L"N", L"••", L"▦", L"↓", L"▱" };
     COLORREF accents[] = { RGB(88, 161, 245), RGB(97, 145, 239), RGB(243, 203, 90), Colors().accent, RGB(111, 190, 148), RGB(125, 175, 220), RGB(171, 180, 190) };
@@ -478,7 +502,7 @@ void PaintDock(HDC target) {
             SelectObject(buffer, old); DeleteObject(dot);
         }
     }
-    BitBlt(target, 0, 0, DOCK_WIDTH, DOCK_HEIGHT, buffer, 0, 0, SRCCOPY);
+    BitBlt(target, 0, 0, client.right, client.bottom, buffer, 0, 0, SRCCOPY);
     SelectObject(buffer, oldBitmap); DeleteObject(bitmap); DeleteDC(buffer);
 }
 
@@ -642,6 +666,10 @@ void ShowTrayMenu() {
     const wchar_t* themeNames[] = { L"Light", L"Glass", L"Dark", L"Midnight" };
     for (int i = 0; i < 4; ++i) AppendMenuW(themes, MF_STRING | (g_themeIndex == i ? MF_CHECKED : 0), 10 + i, themeNames[i]);
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(themes), L"Appearance");
+    HMENU dockMenu = CreatePopupMenu();
+    const wchar_t* dockNames[] = { L"Bottom", L"Left", L"Right" };
+    for (int i = 0; i < 3; ++i) AppendMenuW(dockMenu, MF_STRING | (g_dockPosition == i ? MF_CHECKED : 0), 20 + i, dockNames[i]);
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(dockMenu), L"Dock position");
     AppendMenuW(menu, MF_STRING | (g_hotCorners ? MF_CHECKED : 0), 4, L"Enable Hot Corners");
     AppendMenuW(menu, MF_STRING | (g_windowTitleTheme ? MF_CHECKED : 0), 5, L"Theme window title bars");
     AppendMenuW(menu, MF_STRING | (g_clipboardHistoryEnabled ? MF_CHECKED : 0), 6, L"Clipboard history (text)");
@@ -673,6 +701,7 @@ void ShowTrayMenu() {
         }
         if (g_windowTitleTheme) RefreshWindowTitleTheme();
     }
+    else if (command >= 20 && command <= 22) { g_dockPosition = static_cast<int>(command - 20); PlaceDock(); }
     else if (command == 2) DestroyWindow(g_window);
 }
 
@@ -1447,14 +1476,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (!g_bar) { DestroyWindow(g_window); return 5; }
     SetLayeredWindowAttributes(g_bar, 0, Colors().opacity, LWA_ALPHA);
     ShowWindow(g_bar, SW_SHOWNOACTIVATE);
-    int dockX = info.rcMonitor.left + ((info.rcMonitor.right - info.rcMonitor.left) - DOCK_WIDTH) / 2;
-    int dockY = info.rcWork.bottom - DOCK_HEIGHT - 8;
     g_dock = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
-        DOCK_CLASS_NAME, L"MacosSur Dock", WS_POPUP, dockX, dockY, DOCK_WIDTH, DOCK_HEIGHT,
+        DOCK_CLASS_NAME, L"MacosSur Dock", WS_POPUP, 0, 0, DOCK_WIDTH, DOCK_HEIGHT,
         nullptr, nullptr, instance, nullptr);
     if (!g_dock) { DestroyWindow(g_window); return 6; }
-    SetWindowRgn(g_dock, CreateRoundRectRgn(0, 0, DOCK_WIDTH + 1, DOCK_HEIGHT + 1, 26, 26), TRUE);
     SetLayeredWindowAttributes(g_dock, 0, Colors().opacity, LWA_ALPHA);
+    PlaceDock();
     ShowWindow(g_dock, SW_SHOWNOACTIVATE);
     g_foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
         ForegroundChanged, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
