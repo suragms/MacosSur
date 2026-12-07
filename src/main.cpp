@@ -950,6 +950,49 @@ int MatchingApp(const std::wstring& query) {
     return partial;
 }
 
+void FindStartMenuShortcut(const std::wstring& folder, const std::wstring& needle, std::wstring& exact, std::wstring& partial, int depth) {
+    if (depth > 8 || !exact.empty()) return;
+    WIN32_FIND_DATAW entry{};
+    const std::wstring pattern = folder + L"\\*";
+    HANDLE find = FindFirstFileW(pattern.c_str(), &entry);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0) continue;
+        const std::wstring path = folder + L"\\" + entry.cFileName;
+        if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if ((entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+                FindStartMenuShortcut(path, needle, exact, partial, depth + 1);
+        }
+        else {
+            const size_t extension = path.find_last_of(L'.');
+            if (extension == std::wstring::npos || _wcsicmp(path.c_str() + extension, L".lnk") != 0) continue;
+            std::wstring name = entry.cFileName;
+            name.resize(name.find_last_of(L'.'));
+            const std::wstring lowered = Lower(name);
+            if (lowered == needle) { exact = path; break; }
+            if (partial.empty() && lowered.find(needle) != std::wstring::npos) partial = path;
+        }
+    } while (FindNextFileW(find, &entry));
+    FindClose(find);
+}
+
+bool LaunchStartMenuShortcut(const std::wstring& query) {
+    const std::wstring needle = Lower(query);
+    if (needle.empty()) return false;
+    std::wstring exact, partial;
+    for (const KNOWNFOLDERID* folderId : { &FOLDERID_Programs, &FOLDERID_CommonPrograms }) {
+        PWSTR path = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(*folderId, KF_FLAG_DEFAULT, nullptr, &path))) {
+            FindStartMenuShortcut(path, needle, exact, partial, 0);
+            CoTaskMemFree(path);
+        }
+        if (!exact.empty()) break;
+    }
+    const std::wstring& match = exact.empty() ? partial : exact;
+    if (match.empty()) return false;
+    return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", match.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+}
+
 void UpdateSpotlightHint() {
     if (!g_searchEdit || !g_searchHint) return;
     int length = GetWindowTextLengthW(g_searchEdit);
@@ -959,7 +1002,7 @@ void UpdateSpotlightHint() {
     int match = MatchingApp(query);
     std::wstring hint = query.empty() ? L"Search apps and files on this PC" :
         match >= 0 ? std::wstring(L"Open ") + LAUNCHER_APPS[match].name + L"  ·  Press Enter" :
-        L"Search files and folders  ·  Press Enter";
+        L"Open installed apps or search files  ·  Press Enter";
     SetWindowTextW(g_searchHint, hint.c_str());
 }
 
@@ -972,6 +1015,7 @@ void RunSpotlightQuery() {
     query.resize(length);
     int match = MatchingApp(query);
     if (match >= 0) { LaunchApp(match); return; }
+    if (LaunchStartMenuShortcut(query)) return;
 
     int byteCount = WideCharToMultiByte(CP_UTF8, 0, query.c_str(), -1, nullptr, 0, nullptr, nullptr);
     if (byteCount <= 1) return;
