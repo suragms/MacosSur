@@ -1948,6 +1948,18 @@ LRESULT CALLBACK FinderProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         else if (wParam == VK_F5) NavigateFinder(g_finderPath, false);
         else if (wParam == VK_BACK) FinderGoUp();
         else if (wParam == VK_F2) BeginFinderRename();
+        else if (wParam == VK_UP || wParam == VK_DOWN) {
+            if (!g_finderEntries.empty()) {
+                if (g_finderSelected < 0) g_finderSelected = 0;
+                else g_finderSelected = max(0, min(static_cast<int>(g_finderEntries.size()) - 1, g_finderSelected + (wParam == VK_DOWN ? 1 : -1)));
+                const int visible = (FINDER_HEIGHT - 160) / 34;
+                if (g_finderSelected < g_finderScroll) g_finderScroll = g_finderSelected;
+                else if (g_finderSelected >= g_finderScroll + visible) g_finderScroll = g_finderSelected - visible + 1;
+                InvalidateRect(window, nullptr, FALSE);
+            }
+        }
+        else if (wParam == VK_RETURN && g_finderSelected >= 0) FinderOpenEntry(g_finderSelected);
+        else if (wParam == VK_DELETE && g_finderSelected >= 0) FinderMoveEntryToTrash(window, g_finderSelected);
         else if (wParam == VK_SPACE && g_finderSelected >= 0 && g_finderSelected < static_cast<int>(g_finderEntries.size()) && !g_finderEntries[g_finderSelected].directory)
             OpenQuickLookForPath(g_finderEntries[g_finderSelected].path);
         return 0;
