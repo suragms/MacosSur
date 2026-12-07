@@ -6,6 +6,7 @@
 #include <dwmapi.h>
 #include <gdiplus.h>
 #include <tlhelp32.h>
+#include <psapi.h>
 #include <algorithm>
 #include <cwctype>
 #include <cstring>
@@ -22,6 +23,7 @@ constexpr wchar_t PREVIEW_CLASS_NAME[] = L"MacosSur.QuickLook";
 constexpr wchar_t STAGE_CLASS_NAME[] = L"MacosSur.StageManager";
 constexpr wchar_t FINDER_CLASS_NAME[] = L"MacosSur.Finder";
 constexpr wchar_t FORCEQUIT_CLASS_NAME[] = L"MacosSur.ForceQuit";
+constexpr wchar_t ACTIVITY_CLASS_NAME[] = L"MacosSur.ActivityMonitor";
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT TRAY_ID = 1;
 constexpr UINT HOTKEY_SPOTLIGHT = 0x4D53;
@@ -45,6 +47,8 @@ constexpr int STAGE_WIDTH = 360;
 constexpr int STAGE_HEIGHT = 600;
 constexpr int FORCEQUIT_WIDTH = 520;
 constexpr int FORCEQUIT_HEIGHT = 560;
+constexpr int ACTIVITY_WIDTH = 700;
+constexpr int ACTIVITY_HEIGHT = 600;
 constexpr int FINDER_WIDTH = 940;
 constexpr int FINDER_HEIGHT = 640;
 constexpr int APP_MENU_MAX = 8;
@@ -61,6 +65,7 @@ enum DockAction { Finder, Browser, Notes, ControlCenter, Launchpad, Downloads, T
 HWND g_window;
 HWND g_bar, g_dock, g_launcher, g_searchWindow, g_searchEdit, g_searchHint, g_previewWindow, g_stageWindow, g_finderWindow, g_finderAddress;
 HWND g_forceQuitWindow;
+HWND g_activityWindow;
 HWND g_activeApp;
 HWINEVENTHOOK g_foregroundHook;
 RECT g_appMenuRects[APP_MENU_MAX]{};
@@ -103,6 +108,12 @@ std::vector<ForceQuitEntry> g_forceQuitEntries;
 int g_forceQuitSelected = -1;
 int g_forceQuitScroll = 0;
 int g_forceQuitHover = -1;
+struct ActivityEntry { DWORD processId; std::wstring name; double cpu; SIZE_T workingSet; };
+struct ActivityCpuSample { DWORD processId; ULONGLONG processorTime; };
+std::vector<ActivityEntry> g_activityEntries;
+std::vector<ActivityCpuSample> g_activitySamples;
+ULONGLONG g_activitySystemTime = 0;
+int g_activityScroll = 0;
 struct FinderEntry { std::wstring name, path; bool directory; ULONGLONG size; FILETIME modified; };
 std::vector<FinderEntry> g_finderEntries;
 std::vector<std::wstring> g_finderHistory;
@@ -934,6 +945,7 @@ void OpenSpotlight();
 void OpenQuickLook();
 void OpenStageManager();
 void OpenForceQuit();
+void OpenActivityMonitor();
 
 void SendWindowsShortcut(WORD key) {
     INPUT keys[4]{};
@@ -972,6 +984,7 @@ void LaunchApp(int index) {
     else if (index == 11) SendWindowsShortcut('H');
     else if (index == 12) OpenQuickLook();
     else if (index == 13) OpenStageManager();
+    else if (index == 18) OpenActivityMonitor();
     else if (index == 20) OpenForceQuit();
     else if (index >= 0 && index < LAUNCHER_APP_COUNT && LAUNCHER_APPS[index].command) {
         HINSTANCE result = ShellExecuteW(nullptr, L"open", LAUNCHER_APPS[index].command, nullptr, nullptr, SW_SHOWNORMAL);
@@ -1643,6 +1656,145 @@ void OpenForceQuit() {
     }
 }
 
+ULONGLONG ActivityFileTimeValue(const FILETIME& time) {
+    ULARGE_INTEGER value{}; value.LowPart = time.dwLowDateTime; value.HighPart = time.dwHighDateTime;
+    return value.QuadPart;
+}
+
+void RefreshActivityEntries() {
+    FILETIME idle{}, kernel{}, user{};
+    ULONGLONG systemDelta = 0;
+    if (GetSystemTimes(&idle, &kernel, &user)) {
+        const ULONGLONG systemTime = ActivityFileTimeValue(kernel) + ActivityFileTimeValue(user);
+        if (g_activitySystemTime && systemTime > g_activitySystemTime) systemDelta = systemTime - g_activitySystemTime;
+        g_activitySystemTime = systemTime;
+    }
+    std::vector<ActivityCpuSample> samples;
+    std::vector<ActivityEntry> entries;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W processEntry{}; processEntry.dwSize = sizeof(processEntry);
+        if (Process32FirstW(snapshot, &processEntry)) do {
+            HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, processEntry.th32ProcessID);
+            if (!process) continue;
+            FILETIME created{}, exited{}, processKernel{}, processUser{};
+            double cpu = 0.0;
+            if (GetProcessTimes(process, &created, &exited, &processKernel, &processUser)) {
+                const ULONGLONG processTime = ActivityFileTimeValue(processKernel) + ActivityFileTimeValue(processUser);
+                samples.push_back({ processEntry.th32ProcessID, processTime });
+                const auto previous = std::find_if(g_activitySamples.begin(), g_activitySamples.end(), [&](const ActivityCpuSample& sample) { return sample.processId == processEntry.th32ProcessID; });
+                if (systemDelta && previous != g_activitySamples.end() && processTime >= previous->processorTime)
+                    cpu = min(100.0, (static_cast<double>(processTime - previous->processorTime) * 100.0) / static_cast<double>(systemDelta));
+            }
+            PROCESS_MEMORY_COUNTERS_EX memory{}; memory.cb = sizeof(memory);
+            SIZE_T workingSet = GetProcessMemoryInfo(process, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory)) ? memory.WorkingSetSize : 0;
+            CloseHandle(process);
+            entries.push_back({ processEntry.th32ProcessID, processEntry.szExeFile, cpu, workingSet });
+        } while (Process32NextW(snapshot, &processEntry));
+        CloseHandle(snapshot);
+    }
+    g_activitySamples = std::move(samples);
+    std::sort(entries.begin(), entries.end(), [](const ActivityEntry& a, const ActivityEntry& b) {
+        if (a.cpu != b.cpu) return a.cpu > b.cpu;
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+    g_activityEntries = std::move(entries);
+    g_activityScroll = min(g_activityScroll, max(0, static_cast<int>(g_activityEntries.size()) - 11));
+    if (g_activityWindow) InvalidateRect(g_activityWindow, nullptr, FALSE);
+}
+
+RECT ActivityRow(int visibleIndex) {
+    const int top = 108 + visibleIndex * 36;
+    return RECT{ 20, top, ACTIVITY_WIDTH - 20, top + 32 };
+}
+
+void PaintActivityMonitor(HDC target) {
+    RECT client{ 0, 0, ACTIVITY_WIDTH, ACTIVITY_HEIGHT };
+    HDC buffer = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, client.right, client.bottom);
+    HGDIOBJ oldBitmap = SelectObject(buffer, bitmap);
+    HBRUSH bg = CreateSolidBrush(Colors().bg); FillRect(buffer, &client, bg); DeleteObject(bg);
+    RECT heading{ 24, 16, ACTIVITY_WIDTH - 52, 49 };
+    Label(buffer, L"Activity Monitor", heading, 22, Colors().text, FW_SEMIBOLD);
+    RECT close{ ACTIVITY_WIDTH - 42, 14, ACTIVITY_WIDTH - 14, 42 };
+    CenterLabel(buffer, L"×", close, 22, Colors().secondary);
+    RECT caption{ 26, 48, ACTIVITY_WIDTH - 24, 72 };
+    Label(buffer, L"CPU and memory · refreshes every 2 seconds · F5 to refresh", caption, 12, Colors().secondary);
+    Label(buffer, L"Process", RECT{ 28, 82, 410, 104 }, 10, Colors().secondary, FW_SEMIBOLD);
+    Label(buffer, L"PID", RECT{ 416, 82, 470, 104 }, 10, Colors().secondary, FW_SEMIBOLD);
+    Label(buffer, L"CPU", RECT{ 478, 82, 560, 104 }, 10, Colors().secondary, FW_SEMIBOLD);
+    Label(buffer, L"Memory", RECT{ 566, 82, 676, 104 }, 10, Colors().secondary, FW_SEMIBOLD);
+    const int last = min(static_cast<int>(g_activityEntries.size()), g_activityScroll + 11);
+    for (int index = g_activityScroll; index < last; ++index) {
+        const int visible = index - g_activityScroll;
+        const ActivityEntry& entry = g_activityEntries[index];
+        RECT row = ActivityRow(visible);
+        if (visible % 2 == 1) Rounded(buffer, row, 6, Colors().card);
+        wchar_t pid[24]{}, cpu[24]{}, memory[32]{};
+        swprintf_s(pid, L"%u", entry.processId);
+        swprintf_s(cpu, L"%.1f%%", entry.cpu);
+        if (entry.workingSet >= 1024 * 1024) swprintf_s(memory, L"%.0f MB", static_cast<double>(entry.workingSet) / (1024.0 * 1024.0));
+        else swprintf_s(memory, L"%.0f KB", static_cast<double>(entry.workingSet) / 1024.0);
+        Label(buffer, entry.name.c_str(), RECT{ 30, row.top + 1, 408, row.bottom - 1 }, 12, Colors().text, FW_MEDIUM);
+        Label(buffer, pid, RECT{ 416, row.top + 1, 470, row.bottom - 1 }, 11, Colors().secondary);
+        Label(buffer, cpu, RECT{ 478, row.top + 1, 560, row.bottom - 1 }, 11, Colors().text);
+        Label(buffer, memory, RECT{ 566, row.top + 1, 674, row.bottom - 1 }, 11, Colors().text);
+    }
+    wchar_t count[64]{}; swprintf_s(count, L"%u processes available to MacosSur", static_cast<unsigned>(g_activityEntries.size()));
+    Label(buffer, count, RECT{ 24, ACTIVITY_HEIGHT - 44, 420, ACTIVITY_HEIGHT - 18 }, 10, Colors().secondary);
+    RECT taskManager{ ACTIVITY_WIDTH - 204, ACTIVITY_HEIGHT - 54, ACTIVITY_WIDTH - 20, ACTIVITY_HEIGHT - 18 };
+    Rounded(buffer, taskManager, 9, Colors().card); CenterLabel(buffer, L"Open Task Manager", taskManager, 11, Colors().text, FW_SEMIBOLD);
+    BitBlt(target, 0, 0, client.right, client.bottom, buffer, 0, 0, SRCCOPY);
+    SelectObject(buffer, oldBitmap); DeleteObject(bitmap); DeleteDC(buffer);
+}
+
+LRESULT CALLBACK ActivityMonitorProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_CREATE: SetTimer(window, 1, 2000, nullptr); RefreshActivityEntries(); return 0;
+    case WM_TIMER: RefreshActivityEntries(); return 0;
+    case WM_MOUSEWHEEL: {
+        const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        g_activityScroll = max(0, min(max(0, static_cast<int>(g_activityEntries.size()) - 11), g_activityScroll + (delta < 0 ? 3 : -3)));
+        InvalidateRect(window, nullptr, FALSE); return 0;
+    }
+    case WM_LBUTTONUP: {
+        POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        RECT close{ ACTIVITY_WIDTH - 42, 14, ACTIVITY_WIDTH - 14, 42 };
+        RECT taskManager{ ACTIVITY_WIDTH - 204, ACTIVITY_HEIGHT - 54, ACTIVITY_WIDTH - 20, ACTIVITY_HEIGHT - 18 };
+        if (PtInRect(&close, point)) ShowWindow(window, SW_HIDE);
+        else if (PtInRect(&taskManager, point)) ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) ShowWindow(window, SW_HIDE);
+        else if (wParam == VK_F5) RefreshActivityEntries();
+        return 0;
+    case WM_PAINT: { PAINTSTRUCT ps{}; HDC dc = BeginPaint(window, &ps); PaintActivityMonitor(dc); EndPaint(window, &ps); return 0; }
+    case WM_CLOSE: ShowWindow(window, SW_HIDE); return 0;
+    case WM_DESTROY: KillTimer(window, 1); g_activityWindow = nullptr; g_activityEntries.clear(); g_activitySamples.clear(); g_activitySystemTime = 0; return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+void OpenActivityMonitor() {
+    RefreshActivityEntries();
+    if (!g_activityWindow || !IsWindow(g_activityWindow)) {
+        HMONITOR monitor = MonitorFromWindow(g_bar, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO info{ sizeof(info) }; GetMonitorInfoW(monitor, &info);
+        const int x = info.rcMonitor.left + ((info.rcMonitor.right - info.rcMonitor.left) - ACTIVITY_WIDTH) / 2;
+        const int y = info.rcMonitor.top + ((info.rcMonitor.bottom - info.rcMonitor.top) - ACTIVITY_HEIGHT) / 2;
+        g_activityWindow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, ACTIVITY_CLASS_NAME,
+            L"MacosSur Activity Monitor", WS_POPUP, x, y, ACTIVITY_WIDTH, ACTIVITY_HEIGHT,
+            nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (g_activityWindow) SetWindowRgn(g_activityWindow, CreateRoundRectRgn(0, 0, ACTIVITY_WIDTH + 1, ACTIVITY_HEIGHT + 1, 18, 18), TRUE);
+    }
+    if (g_activityWindow) {
+        SetLayeredWindowAttributes(g_activityWindow, 0, Colors().opacity, LWA_ALPHA);
+        RefreshActivityEntries(); InvalidateRect(g_activityWindow, nullptr, TRUE);
+        ShowWindow(g_activityWindow, SW_SHOWNORMAL); SetForegroundWindow(g_activityWindow);
+    }
+}
+
 std::wstring FinderKnownPath(const KNOWNFOLDERID& id) {
     PWSTR path = nullptr;
     if (FAILED(SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &path))) return {};
@@ -2219,6 +2371,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (g_previewWindow) DestroyWindow(g_previewWindow);
         if (g_stageWindow) DestroyWindow(g_stageWindow);
         if (g_forceQuitWindow) DestroyWindow(g_forceQuitWindow);
+        if (g_activityWindow) DestroyWindow(g_activityWindow);
         if (g_finderWindow) DestroyWindow(g_finderWindow);
         if (g_bar) { DestroyWindow(g_bar); g_bar = nullptr; }
         if (g_dock) { DestroyWindow(g_dock); g_dock = nullptr; }
@@ -2266,6 +2419,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     WNDCLASSEXW forceQuitClass{ sizeof(forceQuitClass) };
     forceQuitClass.lpfnWndProc = ForceQuitProc; forceQuitClass.hInstance = instance; forceQuitClass.hCursor = LoadCursorW(nullptr, IDC_ARROW); forceQuitClass.lpszClassName = FORCEQUIT_CLASS_NAME;
     if (!RegisterClassExW(&forceQuitClass)) return 12;
+    WNDCLASSEXW activityClass{ sizeof(activityClass) };
+    activityClass.lpfnWndProc = ActivityMonitorProc; activityClass.hInstance = instance; activityClass.hCursor = LoadCursorW(nullptr, IDC_ARROW); activityClass.lpszClassName = ACTIVITY_CLASS_NAME;
+    if (!RegisterClassExW(&activityClass)) return 13;
 
     HWND initialForeground = GetForegroundWindow();
     DWORD foregroundPid = 0; if (initialForeground) GetWindowThreadProcessId(initialForeground, &foregroundPid);
