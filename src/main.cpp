@@ -123,6 +123,8 @@ int g_finderScroll = 0;
 int g_finderSelected = -1;
 int g_finderHover = -1;
 bool g_finderRenaming = false;
+int g_finderSortColumn = 0;
+bool g_finderSortAscending = true;
 
 const Palette& Colors() {
     switch (g_themeIndex) {
@@ -182,6 +184,9 @@ void LoadPreferences() {
     g_hotCorners = GetPrivateProfileIntW(L"Desktop", L"HotCorners", 0, g_configPath.c_str()) != 0;
     g_windowTitleTheme = GetPrivateProfileIntW(L"Desktop", L"WindowTitleTheme", 0, g_configPath.c_str()) != 0;
     g_startOnLogin = IsAutoStartEnabled();
+    g_finderSortColumn = static_cast<int>(GetPrivateProfileIntW(L"Finder", L"SortColumn", 0, g_configPath.c_str()));
+    if (g_finderSortColumn < 0 || g_finderSortColumn > 2) g_finderSortColumn = 0;
+    g_finderSortAscending = GetPrivateProfileIntW(L"Finder", L"SortAscending", 1, g_configPath.c_str()) != 0;
 }
 
 void SavePreference(const wchar_t* section, const wchar_t* key, int value) {
@@ -1801,6 +1806,37 @@ std::wstring FinderKnownPath(const KNOWNFOLDERID& id) {
     std::wstring result(path); CoTaskMemFree(path); return result;
 }
 
+std::wstring FinderKindKey(const FinderEntry& entry) {
+    if (entry.directory) return L"folder";
+    const size_t dot = entry.name.find_last_of(L'.');
+    return dot == std::wstring::npos ? L"file" : Lower(entry.name.substr(dot + 1));
+}
+
+void SortFinderEntries() {
+    std::sort(g_finderEntries.begin(), g_finderEntries.end(), [](const FinderEntry& a, const FinderEntry& b) {
+        if (a.directory != b.directory) return a.directory;
+        int comparison = 0;
+        if (g_finderSortColumn == 1) {
+            const std::wstring kindA = FinderKindKey(a), kindB = FinderKindKey(b);
+            comparison = _wcsicmp(kindA.c_str(), kindB.c_str());
+        }
+        else if (g_finderSortColumn == 2) {
+            comparison = a.size < b.size ? -1 : a.size > b.size ? 1 : 0;
+        }
+        if (comparison == 0) comparison = _wcsicmp(a.name.c_str(), b.name.c_str());
+        return g_finderSortAscending ? comparison < 0 : comparison > 0;
+    });
+}
+
+void SetFinderSortColumn(int column) {
+    if (column == g_finderSortColumn) g_finderSortAscending = !g_finderSortAscending;
+    else { g_finderSortColumn = column; g_finderSortAscending = true; }
+    SavePreference(L"Finder", L"SortColumn", g_finderSortColumn);
+    SavePreference(L"Finder", L"SortAscending", g_finderSortAscending ? 1 : 0);
+    SortFinderEntries(); g_finderScroll = 0;
+    if (g_finderWindow) InvalidateRect(g_finderWindow, nullptr, TRUE);
+}
+
 void NavigateFinder(const std::wstring& path, bool addHistory = true) {
     DWORD attributes = GetFileAttributesW(path.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) return;
@@ -1826,10 +1862,7 @@ void NavigateFinder(const std::wstring& path, bool addHistory = true) {
         } while (FindNextFileW(find, &data));
         FindClose(find);
     }
-    std::sort(g_finderEntries.begin(), g_finderEntries.end(), [](const FinderEntry& a, const FinderEntry& b) {
-        if (a.directory != b.directory) return a.directory;
-        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
-    });
+    SortFinderEntries();
     if (g_finderWindow) InvalidateRect(g_finderWindow, nullptr, TRUE);
 }
 
@@ -1875,9 +1908,13 @@ void PaintFinder(HDC target) {
     }
     RECT header{ 212, 91, FINDER_WIDTH - 18, 102 };
     SetBkMode(buffer, TRANSPARENT); SetTextColor(buffer, Colors().secondary);
-    RECT nameHead{ 232, 88, 590, 104 }; Label(buffer, L"Name", nameHead, 10, Colors().secondary, FW_SEMIBOLD);
-    RECT typeHead{ 596, 88, 710, 104 }; Label(buffer, L"Kind", typeHead, 10, Colors().secondary, FW_SEMIBOLD);
-    RECT sizeHead{ 716, 88, 830, 104 }; Label(buffer, L"Size", sizeHead, 10, Colors().secondary, FW_SEMIBOLD);
+    const wchar_t* order = g_finderSortAscending ? L" ↑" : L" ↓";
+    const std::wstring nameLabel = std::wstring(L"Name") + (g_finderSortColumn == 0 ? order : L"");
+    const std::wstring kindLabel = std::wstring(L"Kind") + (g_finderSortColumn == 1 ? order : L"");
+    const std::wstring sizeLabel = std::wstring(L"Size") + (g_finderSortColumn == 2 ? order : L"");
+    RECT nameHead{ 232, 88, 590, 104 }; Label(buffer, nameLabel.c_str(), nameHead, 10, Colors().secondary, FW_SEMIBOLD);
+    RECT typeHead{ 596, 88, 710, 104 }; Label(buffer, kindLabel.c_str(), typeHead, 10, Colors().secondary, FW_SEMIBOLD);
+    RECT sizeHead{ 716, 88, 830, 104 }; Label(buffer, sizeLabel.c_str(), sizeHead, 10, Colors().secondary, FW_SEMIBOLD);
     (void)header;
     const int visibleRows = (FINDER_HEIGHT - 160) / 34;
     if (g_finderEntries.empty()) {
@@ -2049,6 +2086,12 @@ LRESULT CALLBACK FinderProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
     case WM_LBUTTONUP: {
         POINT p{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        if (p.y >= 88 && p.y < 104) {
+            if (p.x >= 212 && p.x < 592) SetFinderSortColumn(0);
+            else if (p.x >= 592 && p.x < 712) SetFinderSortColumn(1);
+            else if (p.x >= 712 && p.x < 836) SetFinderSortColumn(2);
+            return 0;
+        }
         RECT close{ FINDER_WIDTH - 46, 10, FINDER_WIDTH - 16, 42 };
         RECT back{ 18, 52, 56, 86 }, up{ 62, 52, 100, 86 }, newFolder{ 104, 52, 202, 86 };
         if (PtInRect(&close, p)) { ShowWindow(window, SW_HIDE); return 0; }
