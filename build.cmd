@@ -9,5 +9,5 @@ if not exist "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" (
 call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 cd /d "%~dp0"
 if not exist bin mkdir bin
-cl /nologo /EHsc /O2 /W4 /utf-8 /DUNICODE /D_UNICODE src\main.cpp /Fe:bin\MacosSur.exe /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib || exit /b 1
+cl /nologo /EHsc /O2 /W4 /utf-8 /DUNICODE /D_UNICODE src\main.cpp /Fe:bin\MacosSur.exe /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib comdlg32.lib gdiplus.lib || exit /b 1
 endlocal

@@ -2,6 +2,11 @@
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <commdlg.h>
+#include <gdiplus.h>
+#include <cwctype>
+#include <cstring>
+#include <vector>
 #include <string>
 
 namespace {
@@ -9,6 +14,8 @@ constexpr wchar_t CLASS_NAME[] = L"MacosSur.ControlCenter";
 constexpr wchar_t BAR_CLASS_NAME[] = L"MacosSur.MenuBar";
 constexpr wchar_t DOCK_CLASS_NAME[] = L"MacosSur.Dock";
 constexpr wchar_t LAUNCHER_CLASS_NAME[] = L"MacosSur.Launcher";
+constexpr wchar_t SEARCH_CLASS_NAME[] = L"MacosSur.Spotlight";
+constexpr wchar_t PREVIEW_CLASS_NAME[] = L"MacosSur.QuickLook";
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT TRAY_ID = 1;
 constexpr int WIDTH = 356;
@@ -17,7 +24,11 @@ constexpr int BAR_HEIGHT = 32;
 constexpr int DOCK_WIDTH = 510;
 constexpr int DOCK_HEIGHT = 78;
 constexpr int LAUNCHER_WIDTH = 640;
-constexpr int LAUNCHER_HEIGHT = 430;
+constexpr int LAUNCHER_HEIGHT = 500;
+constexpr int SEARCH_WIDTH = 620;
+constexpr int SEARCH_HEIGHT = 128;
+constexpr int PREVIEW_WIDTH = 760;
+constexpr int PREVIEW_HEIGHT = 560;
 struct Palette { COLORREF bg, card, hover, text, secondary, accent; BYTE opacity; };
 constexpr Palette CLASSIC{ RGB(24, 26, 31), RGB(39, 42, 49), RGB(53, 57, 66), RGB(246, 247, 250), RGB(164, 170, 181), RGB(69, 145, 255), 255 };
 constexpr Palette GLASS{ RGB(33, 43, 58), RGB(72, 86, 106), RGB(91, 108, 131), RGB(250, 252, 255), RGB(206, 216, 230), RGB(91, 165, 255), 232 };
@@ -27,7 +38,13 @@ constexpr Palette MIDNIGHT{ RGB(14, 18, 27), RGB(27, 33, 45), RGB(40, 49, 66), R
 enum Action { None, TouchKeyboard, LockScreen };
 enum DockAction { Finder, Browser, Notes, ControlCenter, Launchpad };
 HWND g_window;
-HWND g_bar, g_dock, g_launcher;
+HWND g_bar, g_dock, g_launcher, g_searchWindow, g_searchEdit, g_searchHint, g_previewWindow;
+WNDPROC g_searchEditOriginalProc;
+HBRUSH g_searchEditBrush;
+ULONG_PTR g_gdiplusToken;
+Gdiplus::Image* g_previewImage;
+std::wstring g_previewPath;
+std::wstring g_previewText;
 NOTIFYICONDATAW g_tray{};
 Action g_hover = None;
 int g_dockHover = -1;
@@ -35,6 +52,9 @@ int g_launcherHover = -1;
 bool g_trackingMouse;
 bool g_dockTrackingMouse;
 bool g_glassTheme = true;
+bool g_hotCorners = false;
+bool g_cornerTriggered = false;
+int g_activeCorner = -1;
 int g_themeIndex = 1;
 
 const Palette& Colors() {
@@ -172,6 +192,15 @@ void DrawBattery(HDC dc, int x, int y) {
     }
 }
 
+void DrawSearchIcon(HDC dc, int x, int y) {
+    HPEN pen = CreatePen(PS_SOLID, 2, Colors().secondary);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+    Ellipse(dc, x - 6, y - 7, x + 7, y + 6);
+    MoveToEx(dc, x + 5, y + 5, nullptr); LineTo(dc, x + 11, y + 11);
+    SelectObject(dc, oldBrush); SelectObject(dc, oldPen); DeleteObject(pen);
+}
+
 void PaintBar(HDC target) {
     RECT client{}; GetClientRect(g_bar, &client);
     int width = client.right;
@@ -191,6 +220,7 @@ void PaintBar(HDC target) {
     wchar_t clockText[24]{}; swprintf_s(clockText, L"%02u:%02u", now.wHour, now.wMinute);
     RECT clock{ width - 256, 0, width - 176, BAR_HEIGHT };
     Label(buffer, clockText, clock, 12, Colors().text);
+    DrawSearchIcon(buffer, width - 302, BAR_HEIGHT / 2);
     int x = width - 150;
     DrawBattery(buffer, x, BAR_HEIGHT / 2);
     RECT batt{ x + 34, 0, width - 62, BAR_HEIGHT };
@@ -263,6 +293,7 @@ void OpenTouchKeyboard() {
 }
 
 void HidePanel() { ShowWindow(g_window, SW_HIDE); }
+void HandleHotCorners();
 
 void ShowPanel() {
     POINT cursor{}; GetCursorPos(&cursor);
@@ -287,6 +318,7 @@ void ShowTrayMenu() {
     const wchar_t* themeNames[] = { L"Light", L"Glass", L"Dark", L"Midnight" };
     for (int i = 0; i < 4; ++i) AppendMenuW(themes, MF_STRING | (g_themeIndex == i ? MF_CHECKED : 0), 10 + i, themeNames[i]);
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(themes), L"Appearance");
+    AppendMenuW(menu, MF_STRING | (g_hotCorners ? MF_CHECKED : 0), 4, L"Enable Hot Corners");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 2, L"Exit MacosSur");
     POINT point{}; GetCursorPos(&point);
@@ -294,11 +326,17 @@ void ShowTrayMenu() {
     UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, g_window, nullptr);
     DestroyMenu(menu);
     if (command == 1) ShowPanel();
+    else if (command == 4) { g_hotCorners = !g_hotCorners; g_activeCorner = -1; g_cornerTriggered = false; }
     else if (command >= 10 && command <= 13) {
         g_themeIndex = static_cast<int>(command - 10);
         g_glassTheme = g_themeIndex == 1;
-        for (HWND hwnd : { g_window, g_bar, g_dock, g_launcher }) {
+        for (HWND hwnd : { g_window, g_bar, g_dock, g_launcher, g_searchWindow }) {
             if (hwnd) { SetLayeredWindowAttributes(hwnd, 0, Colors().opacity, LWA_ALPHA); InvalidateRect(hwnd, nullptr, FALSE); }
+        }
+        if (g_searchWindow) {
+            if (g_searchEditBrush) DeleteObject(g_searchEditBrush);
+            g_searchEditBrush = CreateSolidBrush(Colors().card);
+            InvalidateRect(g_searchEdit, nullptr, TRUE);
         }
     }
     else if (command == 2) DestroyWindow(g_window);
@@ -332,8 +370,328 @@ constexpr LauncherApp LAUNCHER_APPS[] = {
     { L"File Explorer", L"explorer.exe" }, { L"Microsoft Edge", L"msedge.exe" }, { L"Notepad", L"notepad.exe" },
     { L"Calculator", L"calc.exe" }, { L"Settings", L"ms-settings:" }, { L"Paint", L"mspaint.exe" },
     { L"Task View", nullptr }, { L"Touch Keyboard", L"TabTip.exe" }, { L"Control Center", nullptr },
-    { L"Search", nullptr }, { L"Widgets", L"ms-widgets:" }, { L"Voice Typing", nullptr }
+    { L"Search", nullptr }, { L"Widgets", L"ms-widgets:" }, { L"Voice Typing", nullptr }, { L"Quick Look", nullptr }
 };
+
+void OpenSpotlight();
+void OpenQuickLook();
+
+void SendWindowsShortcut(WORD key) {
+    INPUT keys[4]{};
+    keys[0].type = INPUT_KEYBOARD; keys[0].ki.wVk = VK_LWIN;
+    keys[1].type = INPUT_KEYBOARD; keys[1].ki.wVk = key;
+    keys[2].type = INPUT_KEYBOARD; keys[2].ki.wVk = key; keys[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    keys[3].type = INPUT_KEYBOARD; keys[3].ki.wVk = VK_LWIN; keys[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(4, keys, sizeof(INPUT));
+}
+
+void HandleHotCorners() {
+    if (!g_hotCorners) return;
+    POINT cursor{}; GetCursorPos(&cursor);
+    HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{ sizeof(info) };
+    if (!GetMonitorInfoW(monitor, &info)) return;
+    constexpr int edge = 3;
+    int corner = -1;
+    if (cursor.x <= info.rcMonitor.left + edge && cursor.y <= info.rcMonitor.top + edge) corner = 0;
+    else if (cursor.x >= info.rcMonitor.right - edge - 1 && cursor.y <= info.rcMonitor.top + edge) corner = 1;
+    else if (cursor.x <= info.rcMonitor.left + edge && cursor.y >= info.rcMonitor.bottom - edge - 1) corner = 2;
+    else if (cursor.x >= info.rcMonitor.right - edge - 1 && cursor.y >= info.rcMonitor.bottom - edge - 1) corner = 3;
+    if (corner != g_activeCorner) { g_activeCorner = corner; g_cornerTriggered = false; }
+    if (corner < 0 || g_cornerTriggered) return;
+    g_cornerTriggered = true;
+    if (corner == 0) SendWindowsShortcut(VK_TAB);
+    else if (corner == 1) OpenSpotlight();
+    else if (corner == 2) OpenDockAction(Launchpad);
+    else ShowPanel();
+}
+
+void LaunchApp(int index) {
+    if (index == 6) SendWindowsShortcut(VK_TAB);
+    else if (index == 8) ShowPanel();
+    else if (index == 9) OpenSpotlight();
+    else if (index == 11) SendWindowsShortcut('H');
+    else if (index == 12) OpenQuickLook();
+    else if (index >= 0 && index < 13 && LAUNCHER_APPS[index].command)
+        ShellExecuteW(nullptr, L"open", LAUNCHER_APPS[index].command, nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+std::wstring Lower(std::wstring value) {
+    for (wchar_t& ch : value) ch = static_cast<wchar_t>(std::towlower(ch));
+    return value;
+}
+
+int MatchingApp(const std::wstring& query) {
+    if (query.empty()) return -1;
+    const std::wstring needle = Lower(query);
+    int partial = -1;
+    for (int i = 0; i < 13; ++i) {
+        if (i == 9) continue;
+        const std::wstring name = Lower(LAUNCHER_APPS[i].name);
+        if (name == needle) return i;
+        if (partial < 0 && name.find(needle) != std::wstring::npos) partial = i;
+    }
+    return partial;
+}
+
+void UpdateSpotlightHint() {
+    if (!g_searchEdit || !g_searchHint) return;
+    int length = GetWindowTextLengthW(g_searchEdit);
+    std::wstring query(static_cast<size_t>(length) + 1, L'\0');
+    if (length) GetWindowTextW(g_searchEdit, &query[0], length + 1);
+    query.resize(length);
+    int match = MatchingApp(query);
+    std::wstring hint = query.empty() ? L"Search apps and files on this PC" :
+        match >= 0 ? std::wstring(L"Open ") + LAUNCHER_APPS[match].name + L"  ·  Press Enter" :
+        L"Search files and folders  ·  Press Enter";
+    SetWindowTextW(g_searchHint, hint.c_str());
+}
+
+void RunSpotlightQuery() {
+    if (!g_searchEdit) return;
+    int length = GetWindowTextLengthW(g_searchEdit);
+    if (length <= 0) return;
+    std::wstring query(static_cast<size_t>(length) + 1, L'\0');
+    GetWindowTextW(g_searchEdit, &query[0], length + 1);
+    query.resize(length);
+    int match = MatchingApp(query);
+    if (match >= 0) { LaunchApp(match); return; }
+
+    int byteCount = WideCharToMultiByte(CP_UTF8, 0, query.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (byteCount <= 1) return;
+    std::string utf8(static_cast<size_t>(byteCount), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, query.c_str(), -1, &utf8[0], byteCount, nullptr, nullptr);
+    utf8.resize(byteCount - 1);
+    const char hex[] = "0123456789ABCDEF";
+    std::wstring uri = L"search-ms:query=";
+    for (unsigned char ch : utf8) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.')
+            uri.push_back(static_cast<wchar_t>(ch));
+        else if (ch == ' ') uri += L"%20";
+        else { uri.push_back(L'%'); uri.push_back(hex[ch >> 4]); uri.push_back(hex[ch & 15]); }
+    }
+    ShellExecuteW(nullptr, L"open", uri.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void PaintSpotlight(HDC target) {
+    RECT client{ 0, 0, SEARCH_WIDTH, SEARCH_HEIGHT };
+    HDC buffer = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, SEARCH_WIDTH, SEARCH_HEIGHT);
+    HGDIOBJ oldBitmap = SelectObject(buffer, bitmap);
+    HBRUSH bg = CreateSolidBrush(Colors().bg); FillRect(buffer, &client, bg); DeleteObject(bg);
+    RECT title{ 23, 11, SEARCH_WIDTH - 20, 37 };
+    Label(buffer, L"Spotlight", title, 15, Colors().secondary, FW_SEMIBOLD);
+    DrawSearchIcon(buffer, 29, 59);
+    RECT line{ 52, 39, SEARCH_WIDTH - 22, 80 };
+    Rounded(buffer, line, 10, Colors().card);
+    BitBlt(target, 0, 0, SEARCH_WIDTH, SEARCH_HEIGHT, buffer, 0, 0, SRCCOPY);
+    SelectObject(buffer, oldBitmap); DeleteObject(bitmap); DeleteDC(buffer);
+}
+
+LRESULT CALLBACK SearchEditProc(HWND edit, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_KEYDOWN && (wParam == VK_RETURN || wParam == VK_ESCAPE)) {
+        SendMessageW(GetParent(edit), WM_APP + 2, wParam, 0); return 0;
+    }
+    return CallWindowProcW(g_searchEditOriginalProc, edit, message, wParam, lParam);
+}
+
+LRESULT CALLBACK SearchProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_CREATE: {
+        g_searchEditBrush = CreateSolidBrush(Colors().card);
+        g_searchEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+            63, 43, SEARCH_WIDTH - 95, 32, window, reinterpret_cast<HMENU>(1), GetModuleHandleW(nullptr), nullptr);
+        g_searchHint = CreateWindowExW(0, L"STATIC", L"Search apps and files on this PC", WS_CHILD | WS_VISIBLE,
+            24, 86, SEARCH_WIDTH - 42, 24, window, reinterpret_cast<HMENU>(2), GetModuleHandleW(nullptr), nullptr);
+        HFONT font = CreateFontW(-18, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Variable");
+        SendMessageW(g_searchEdit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        g_searchEditOriginalProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_searchEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(SearchEditProc)));
+        UpdateSpotlightHint(); return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wParam) == 1 && HIWORD(wParam) == EN_UPDATE) UpdateSpotlightHint();
+        return 0;
+    case WM_APP + 2:
+        if (wParam == VK_RETURN) RunSpotlightQuery();
+        if (wParam == VK_RETURN || wParam == VK_ESCAPE) ShowWindow(window, SW_HIDE);
+        return 0;
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORSTATIC:
+        SetTextColor(reinterpret_cast<HDC>(wParam), Colors().text);
+        SetBkColor(reinterpret_cast<HDC>(wParam), Colors().card);
+        return reinterpret_cast<LRESULT>(g_searchEditBrush);
+    case WM_PAINT: { PAINTSTRUCT ps{}; HDC dc = BeginPaint(window, &ps); PaintSpotlight(dc); EndPaint(window, &ps); return 0; }
+    case WM_ACTIVATE: if (LOWORD(wParam) == WA_INACTIVE) ShowWindow(window, SW_HIDE); return 0;
+    case WM_CLOSE: ShowWindow(window, SW_HIDE); return 0;
+    case WM_DESTROY:
+        if (g_searchEdit) { HFONT font = reinterpret_cast<HFONT>(SendMessageW(g_searchEdit, WM_GETFONT, 0, 0)); if (font) DeleteObject(font); }
+        if (g_searchEditBrush) { DeleteObject(g_searchEditBrush); g_searchEditBrush = nullptr; }
+        g_searchEdit = nullptr; g_searchHint = nullptr; g_searchWindow = nullptr; return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+void OpenSpotlight() {
+    if (!g_searchWindow || !IsWindow(g_searchWindow)) {
+        HMONITOR monitor = MonitorFromWindow(g_bar, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO info{ sizeof(info) }; GetMonitorInfoW(monitor, &info);
+        int x = info.rcMonitor.left + ((info.rcMonitor.right - info.rcMonitor.left) - SEARCH_WIDTH) / 2;
+        int y = info.rcMonitor.top + BAR_HEIGHT + 8;
+        g_searchWindow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, SEARCH_CLASS_NAME,
+            L"MacosSur Spotlight", WS_POPUP, x, y, SEARCH_WIDTH, SEARCH_HEIGHT, nullptr, nullptr,
+            GetModuleHandleW(nullptr), nullptr);
+        if (g_searchWindow) SetWindowRgn(g_searchWindow, CreateRoundRectRgn(0, 0, SEARCH_WIDTH + 1, SEARCH_HEIGHT + 1, 18, 18), TRUE);
+    }
+    if (g_searchWindow) {
+        SetLayeredWindowAttributes(g_searchWindow, 0, Colors().opacity, LWA_ALPHA);
+        SetWindowTextW(g_searchEdit, L"");
+        UpdateSpotlightHint(); ShowWindow(g_searchWindow, SW_SHOWNORMAL);
+        SetForegroundWindow(g_searchWindow); SetFocus(g_searchEdit);
+    }
+}
+
+bool IsImageFile(const std::wstring& path) {
+    const size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos) return false;
+    const std::wstring ext = Lower(path.substr(dot));
+    return ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".bmp" || ext == L".gif" || ext == L".tif" || ext == L".tiff";
+}
+
+bool IsTextFile(const std::wstring& path) {
+    const size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos) return false;
+    const std::wstring ext = Lower(path.substr(dot));
+    return ext == L".txt" || ext == L".md" || ext == L".log" || ext == L".csv" || ext == L".json" ||
+        ext == L".xml" || ext == L".html" || ext == L".css" || ext == L".js" || ext == L".cpp" ||
+        ext == L".h" || ext == L".ini" || ext == L".yml" || ext == L".yaml";
+}
+
+void ReadTextFile(const std::wstring& path) {
+    g_previewText.clear();
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    std::vector<char> bytes(128 * 1024);
+    DWORD read = 0;
+    ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr);
+    CloseHandle(file);
+    if (read >= 2 && static_cast<unsigned char>(bytes[0]) == 0xFF && static_cast<unsigned char>(bytes[1]) == 0xFE) {
+        size_t chars = (read - 2) / sizeof(wchar_t);
+        g_previewText.resize(chars);
+        if (chars) memcpy(&g_previewText[0], bytes.data() + 2, chars * sizeof(wchar_t));
+    }
+    else {
+        const char* data = bytes.data(); int size = static_cast<int>(read);
+        if (read >= 3 && static_cast<unsigned char>(bytes[0]) == 0xEF && static_cast<unsigned char>(bytes[1]) == 0xBB && static_cast<unsigned char>(bytes[2]) == 0xBF) { data += 3; size -= 3; }
+        int chars = size > 0 ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data, size, nullptr, 0) : 0;
+        UINT codePage = CP_UTF8;
+        if (chars <= 0 && size > 0) { codePage = CP_ACP; chars = MultiByteToWideChar(codePage, 0, data, size, nullptr, 0); }
+        if (chars > 0) {
+            g_previewText.resize(chars);
+            MultiByteToWideChar(codePage, 0, data, size, &g_previewText[0], chars);
+        }
+    }
+    if (read == bytes.size()) g_previewText += L"\r\n\r\n[Preview limited to the first 128 KB]";
+}
+
+void PaintQuickLook(HDC target) {
+    RECT client{ 0, 0, PREVIEW_WIDTH, PREVIEW_HEIGHT };
+    HDC buffer = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, PREVIEW_WIDTH, PREVIEW_HEIGHT);
+    HGDIOBJ oldBitmap = SelectObject(buffer, bitmap);
+    HBRUSH bg = CreateSolidBrush(Colors().bg); FillRect(buffer, &client, bg); DeleteObject(bg);
+    const wchar_t* fileName = wcsrchr(g_previewPath.c_str(), L'\\');
+    fileName = fileName ? fileName + 1 : g_previewPath.c_str();
+    RECT title{ 24, 16, PREVIEW_WIDTH - 62, 48 };
+    Label(buffer, fileName, title, 18, Colors().text, FW_SEMIBOLD);
+    RECT closeBox{ PREVIEW_WIDTH - 44, 14, PREVIEW_WIDTH - 18, 42 };
+    CenterLabel(buffer, L"×", closeBox, 22, Colors().secondary);
+    RECT body{ 24, 58, PREVIEW_WIDTH - 24, PREVIEW_HEIGHT - 68 };
+    Rounded(buffer, body, 12, Colors().card);
+    if (g_previewImage && g_previewImage->GetLastStatus() == Gdiplus::Ok) {
+        Gdiplus::Graphics graphics(buffer);
+        const UINT iw = g_previewImage->GetWidth(), ih = g_previewImage->GetHeight();
+        if (iw && ih) {
+            const float scale = min((body.right - body.left - 24.0f) / iw, (body.bottom - body.top - 24.0f) / ih);
+            const int width = static_cast<int>(iw * scale), height = static_cast<int>(ih * scale);
+            const int x = body.left + (body.right - body.left - width) / 2;
+            const int y = body.top + (body.bottom - body.top - height) / 2;
+            graphics.DrawImage(g_previewImage, x, y, width, height);
+        }
+    }
+    else if (!g_previewText.empty()) {
+        RECT content{ body.left + 16, body.top + 14, body.right - 16, body.bottom - 14 };
+        HFONT font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Consolas");
+        HGDIOBJ oldFont = SelectObject(buffer, font);
+        SetBkMode(buffer, TRANSPARENT); SetTextColor(buffer, Colors().text);
+        DrawTextW(buffer, g_previewText.c_str(), static_cast<int>(g_previewText.size()), &content, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(buffer, oldFont); DeleteObject(font);
+    }
+    else {
+        RECT unsupported{ body.left + 18, body.top + 20, body.right - 18, body.bottom - 20 };
+        CenterLabel(buffer, L"No built-in preview for this file type.\nUse Open in app to view it.", unsupported, 16, Colors().secondary);
+    }
+    RECT open{ PREVIEW_WIDTH - 154, PREVIEW_HEIGHT - 53, PREVIEW_WIDTH - 22, PREVIEW_HEIGHT - 17 };
+    Rounded(buffer, open, 10, Colors().accent);
+    CenterLabel(buffer, L"Open in app", open, 13, Colors().text, FW_SEMIBOLD);
+    BitBlt(target, 0, 0, PREVIEW_WIDTH, PREVIEW_HEIGHT, buffer, 0, 0, SRCCOPY);
+    SelectObject(buffer, oldBitmap); DeleteObject(bitmap); DeleteDC(buffer);
+}
+
+LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_PAINT: { PAINTSTRUCT ps{}; HDC dc = BeginPaint(window, &ps); PaintQuickLook(dc); EndPaint(window, &ps); return 0; }
+    case WM_LBUTTONUP: {
+        POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        RECT closeBox{ PREVIEW_WIDTH - 48, 10, PREVIEW_WIDTH, 48 };
+        RECT open{ PREVIEW_WIDTH - 154, PREVIEW_HEIGHT - 53, PREVIEW_WIDTH - 22, PREVIEW_HEIGHT - 17 };
+        if (PtInRect(&closeBox, point)) ShowWindow(window, SW_HIDE);
+        else if (PtInRect(&open, point)) { ShellExecuteW(nullptr, L"open", g_previewPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL); ShowWindow(window, SW_HIDE); }
+        return 0;
+    }
+    case WM_KEYDOWN: if (wParam == VK_ESCAPE) ShowWindow(window, SW_HIDE); return 0;
+    case WM_ACTIVATE: if (LOWORD(wParam) == WA_INACTIVE) ShowWindow(window, SW_HIDE); return 0;
+    case WM_CLOSE: ShowWindow(window, SW_HIDE); return 0;
+    case WM_DESTROY:
+        if (g_previewImage) { delete g_previewImage; g_previewImage = nullptr; }
+        g_previewWindow = nullptr; return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+void OpenQuickLook() {
+    wchar_t path[MAX_PATH]{};
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog); dialog.hwndOwner = g_launcher;
+    dialog.lpstrFilter = L"All files\0*.*\0Images\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff\0Text files\0*.txt;*.md;*.log;*.csv;*.json;*.xml;*.html;*.css;*.js;*.cpp;*.h;*.ini;*.yml;*.yaml\0";
+    dialog.lpstrFile = path; dialog.nMaxFile = MAX_PATH; dialog.lpstrTitle = L"Quick Look — choose a file";
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameW(&dialog)) return;
+    g_previewPath = path; g_previewText.clear();
+    if (g_previewImage) { delete g_previewImage; g_previewImage = nullptr; }
+    if (IsImageFile(g_previewPath) && g_gdiplusToken) {
+        g_previewImage = Gdiplus::Image::FromFile(g_previewPath.c_str(), FALSE);
+        if (g_previewImage && g_previewImage->GetLastStatus() != Gdiplus::Ok) { delete g_previewImage; g_previewImage = nullptr; }
+    }
+    else if (IsTextFile(g_previewPath)) ReadTextFile(g_previewPath);
+    if (!g_previewWindow || !IsWindow(g_previewWindow)) {
+        HMONITOR monitor = MonitorFromWindow(g_bar, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO info{ sizeof(info) }; GetMonitorInfoW(monitor, &info);
+        int x = info.rcMonitor.left + ((info.rcMonitor.right - info.rcMonitor.left) - PREVIEW_WIDTH) / 2;
+        int y = info.rcMonitor.top + ((info.rcMonitor.bottom - info.rcMonitor.top) - PREVIEW_HEIGHT) / 2;
+        g_previewWindow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, PREVIEW_CLASS_NAME,
+            L"MacosSur Quick Look", WS_POPUP, x, y, PREVIEW_WIDTH, PREVIEW_HEIGHT, nullptr, nullptr,
+            GetModuleHandleW(nullptr), nullptr);
+        if (g_previewWindow) SetWindowRgn(g_previewWindow, CreateRoundRectRgn(0, 0, PREVIEW_WIDTH + 1, PREVIEW_HEIGHT + 1, 18, 18), TRUE);
+    }
+    if (g_previewWindow) {
+        SetLayeredWindowAttributes(g_previewWindow, 0, Colors().opacity, LWA_ALPHA);
+        SetWindowTextW(g_previewWindow, g_previewPath.c_str());
+        InvalidateRect(g_previewWindow, nullptr, TRUE); ShowWindow(g_previewWindow, SW_SHOWNORMAL); SetForegroundWindow(g_previewWindow);
+    }
+}
 
 RECT LauncherAppRect(int index) {
     const int col = index % 3, row = index / 3;
@@ -351,7 +709,7 @@ void PaintLauncher(HDC target) {
     Label(buffer, L"Applications", heading, 24, Colors().text, FW_SEMIBOLD);
     RECT help{ 32, 61, LAUNCHER_WIDTH - 30, 88 };
     Label(buffer, L"Launch Windows apps from MacosSur", help, 13, Colors().secondary);
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 13; ++i) {
         RECT r = LauncherAppRect(i); Rounded(buffer, r, 14, g_launcherHover == i ? Colors().hover : Colors().card);
         RECT icon{ r.left + 10, r.top + 11, r.left + 50, r.top + 51 };
         COLORREF color = i == 8 ? Colors().accent : RGB(88 + (i * 13) % 100, 130 + (i * 11) % 80, 205);
@@ -371,25 +729,16 @@ LRESULT CALLBACK LauncherProc(HWND window, UINT message, WPARAM wParam, LPARAM l
     switch (message) {
     case WM_MOUSEMOVE: {
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) }; int hover = -1;
-        for (int i = 0; i < 12; ++i) { RECT r = LauncherAppRect(i); if (PtInRect(&r, point)) hover = i; }
+        for (int i = 0; i < 13; ++i) { RECT r = LauncherAppRect(i); if (PtInRect(&r, point)) hover = i; }
         if (hover != g_launcherHover) { g_launcherHover = hover; InvalidateRect(window, nullptr, FALSE); }
         return 0;
     }
     case WM_LBUTTONUP: {
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        for (int i = 0; i < 12; ++i) { RECT r = LauncherAppRect(i); if (!PtInRect(&r, point)) continue;
-            if (i == 8) ShowPanel();
-            else if (i == 6 || i == 9 || i == 11) {
-                WORD key = i == 6 ? VK_TAB : i == 9 ? 'S' : 'H';
-                INPUT keys[4]{};
-                keys[0].type = INPUT_KEYBOARD; keys[0].ki.wVk = VK_LWIN;
-                keys[1].type = INPUT_KEYBOARD; keys[1].ki.wVk = key;
-                keys[2].type = INPUT_KEYBOARD; keys[2].ki.wVk = key; keys[2].ki.dwFlags = KEYEVENTF_KEYUP;
-                keys[3].type = INPUT_KEYBOARD; keys[3].ki.wVk = VK_LWIN; keys[3].ki.dwFlags = KEYEVENTF_KEYUP;
-                SendInput(4, keys, sizeof(INPUT));
-            }
-            else ShellExecuteW(nullptr, L"open", LAUNCHER_APPS[i].command, nullptr, nullptr, SW_SHOWNORMAL);
-            ShowWindow(window, SW_HIDE); break;
+        for (int i = 0; i < 13; ++i) { RECT r = LauncherAppRect(i); if (!PtInRect(&r, point)) continue;
+            LaunchApp(i);
+            if (i != 9) ShowWindow(window, SW_HIDE);
+            break;
         }
         return 0;
     }
@@ -414,6 +763,7 @@ LRESULT CALLBACK BarProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
         RECT client{}; GetClientRect(window, &client);
         if (point.x >= client.right - 56) ShowPanel();
         else if (point.x < 170) OpenDockAction(Launchpad);
+        else if (point.x >= client.right - 322 && point.x < client.right - 282) OpenSpotlight();
         else if (point.x >= client.right - 256 && point.x < client.right - 176)
             ShellExecuteW(nullptr, L"open", L"ms-actioncenter:", nullptr, nullptr, SW_SHOWNORMAL);
         return 0;
@@ -451,6 +801,7 @@ LRESULT CALLBACK DockProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_CREATE:
+        SetTimer(window, 2, 180, nullptr);
         SetLayeredWindowAttributes(window, 0, Colors().opacity, LWA_ALPHA);
         g_tray.cbSize = sizeof(g_tray);
         g_tray.hWnd = window;
@@ -462,6 +813,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         Shell_NotifyIconW(NIM_ADD, &g_tray);
         g_tray.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &g_tray);
+        return 0;
+    case WM_TIMER:
+        if (wParam == 2) HandleHotCorners();
         return 0;
     case WM_TRAY:
         if (LOWORD(lParam) == WM_LBUTTONUP || LOWORD(lParam) == WM_LBUTTONDBLCLK) TogglePanel();
@@ -498,6 +852,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_CLOSE:
         HidePanel(); return 0;
     case WM_DESTROY:
+        KillTimer(window, 2);
+        if (g_searchWindow) DestroyWindow(g_searchWindow);
+        if (g_previewWindow) DestroyWindow(g_previewWindow);
         if (g_bar) { DestroyWindow(g_bar); g_bar = nullptr; }
         if (g_dock) { DestroyWindow(g_dock); g_dock = nullptr; }
         Shell_NotifyIconW(NIM_DELETE, &g_tray);
@@ -509,6 +866,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    Gdiplus::GdiplusStartupInput gdiplusInput;
+    Gdiplus::GdiplusStartup(&g_gdiplusToken, &gdiplusInput, nullptr);
     WNDCLASSEXW wc{ sizeof(wc) };
     wc.lpfnWndProc = WindowProc;
     wc.hInstance = instance;
@@ -526,6 +885,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     WNDCLASSEXW launcherClass{ sizeof(launcherClass) };
     launcherClass.lpfnWndProc = LauncherProc; launcherClass.hInstance = instance; launcherClass.hCursor = LoadCursorW(nullptr, IDC_ARROW); launcherClass.lpszClassName = LAUNCHER_CLASS_NAME;
     if (!RegisterClassExW(&launcherClass)) return 7;
+    WNDCLASSEXW searchClass{ sizeof(searchClass) };
+    searchClass.lpfnWndProc = SearchProc; searchClass.hInstance = instance; searchClass.hCursor = LoadCursorW(nullptr, IDC_ARROW); searchClass.lpszClassName = SEARCH_CLASS_NAME;
+    if (!RegisterClassExW(&searchClass)) return 8;
+    WNDCLASSEXW previewClass{ sizeof(previewClass) };
+    previewClass.lpfnWndProc = PreviewProc; previewClass.hInstance = instance; previewClass.hCursor = LoadCursorW(nullptr, IDC_ARROW); previewClass.lpszClassName = PREVIEW_CLASS_NAME;
+    if (!RegisterClassExW(&previewClass)) return 9;
 
     g_window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, CLASS_NAME, L"MacosSur Control Center",
         WS_POPUP, 0, 0, WIDTH, HEIGHT, nullptr, nullptr, instance, nullptr);
@@ -557,5 +922,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+    if (g_previewImage) { delete g_previewImage; g_previewImage = nullptr; }
+    if (g_gdiplusToken) Gdiplus::GdiplusShutdown(g_gdiplusToken);
     return static_cast<int>(message.wParam);
 }
