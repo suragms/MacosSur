@@ -47,6 +47,7 @@ constexpr Palette CLASSIC{ RGB(24, 26, 31), RGB(39, 42, 49), RGB(53, 57, 66), RG
 constexpr Palette GLASS{ RGB(33, 43, 58), RGB(72, 86, 106), RGB(91, 108, 131), RGB(250, 252, 255), RGB(206, 216, 230), RGB(91, 165, 255), 232 };
 constexpr Palette LIGHT{ RGB(237, 241, 247), RGB(255, 255, 255), RGB(222, 230, 240), RGB(29, 35, 45), RGB(99, 108, 121), RGB(42, 123, 238), 245 };
 constexpr Palette MIDNIGHT{ RGB(14, 18, 27), RGB(27, 33, 45), RGB(40, 49, 66), RGB(239, 243, 250), RGB(153, 165, 184), RGB(117, 142, 255), 255 };
+constexpr Palette WACOS{ RGB(229, 234, 242), RGB(246, 248, 252), RGB(214, 223, 236), RGB(30, 36, 46), RGB(93, 103, 119), RGB(0, 122, 255), 224 };
 
 enum Action { None, TouchKeyboard, LockScreen, Network, Bluetooth, Display, Sound };
 enum DockAction { Finder, Browser, Notes, ControlCenter, Launchpad, Downloads, Trash };
@@ -100,6 +101,7 @@ const Palette& Colors() {
     case 0: return LIGHT;
     case 2: return CLASSIC;
     case 3: return MIDNIGHT;
+    case 4: return WACOS;
     default: return GLASS;
     }
 }
@@ -111,8 +113,8 @@ void LoadPreferences() {
     CreateDirectoryW(folder.c_str(), nullptr);
     g_configPath = folder + L"\\settings.ini";
     g_themeIndex = static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"Theme", 1, g_configPath.c_str()));
-    if (g_themeIndex < 0 || g_themeIndex > 3) g_themeIndex = 1;
-    g_glassTheme = g_themeIndex == 1;
+    if (g_themeIndex < 0 || g_themeIndex > 4) g_themeIndex = 1;
+    g_glassTheme = g_themeIndex == 1 || g_themeIndex == 4;
     g_dockPosition = static_cast<int>(GetPrivateProfileIntW(L"Dock", L"Position", 0, g_configPath.c_str()));
     if (g_dockPosition < 0 || g_dockPosition > 2) g_dockPosition = 0;
     g_hotCorners = GetPrivateProfileIntW(L"Desktop", L"HotCorners", 0, g_configPath.c_str()) != 0;
@@ -699,8 +701,8 @@ void ShowTrayMenu() {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 1, L"Open Control Center");
     HMENU themes = CreatePopupMenu();
-    const wchar_t* themeNames[] = { L"Light", L"Glass", L"Dark", L"Midnight" };
-    for (int i = 0; i < 4; ++i) AppendMenuW(themes, MF_STRING | (g_themeIndex == i ? MF_CHECKED : 0), 10 + i, themeNames[i]);
+    const wchar_t* themeNames[] = { L"Light", L"Glass", L"Dark", L"Midnight", L"WacOS style" };
+    for (int i = 0; i < 5; ++i) AppendMenuW(themes, MF_STRING | (g_themeIndex == i ? MF_CHECKED : 0), 10 + i, themeNames[i]);
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(themes), L"Appearance");
     HMENU dockMenu = CreatePopupMenu();
     const wchar_t* dockNames[] = { L"Bottom", L"Left", L"Right" };
@@ -724,9 +726,9 @@ void ShowTrayMenu() {
         else { RemoveClipboardFormatListener(g_window); g_clipboardHistory.clear(); }
         if (g_bar) InvalidateRect(g_bar, nullptr, FALSE);
     }
-    else if (command >= 10 && command <= 13) {
+    else if (command >= 10 && command <= 14) {
         g_themeIndex = static_cast<int>(command - 10);
-        g_glassTheme = g_themeIndex == 1;
+        g_glassTheme = g_themeIndex == 1 || g_themeIndex == 4;
         SavePreference(L"Appearance", L"Theme", g_themeIndex);
         for (HWND hwnd : { g_window, g_bar, g_dock, g_launcher, g_searchWindow, g_previewWindow, g_stageWindow, g_finderWindow }) {
             if (hwnd) { SetLayeredWindowAttributes(hwnd, 0, Colors().opacity, LWA_ALPHA); InvalidateRect(hwnd, nullptr, FALSE); }

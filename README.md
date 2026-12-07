@@ -6,7 +6,7 @@ MacosSur is an original Windows desktop shell, built from scratch with native Wi
 
 - Open the Windows touch keyboard from the notification area.
 - Lock the Windows session with the system LockWorkStation action.
-- Switch among Light, Glass, Dark, and Midnight appearances.
+- Switch among Light, Glass, Dark, Midnight, and the original WacOS style appearance.
 - Use a Control Center with Touch Keyboard, Lock Screen, Wi-Fi, Bluetooth, display, and sound actions.
 - Browse folders in MacosSur Finder; open Web, Notes, Control Center, Apps, Downloads, and Recycle Bin from the Dock.
 - Move the Dock to the bottom, left, or right edge from the notification-area menu.
@@ -26,7 +26,7 @@ MacosSur is an original Windows desktop shell, built from scratch with native Wi
 - Preview common image and text files in Quick Look, then open them in their Windows app.
 - Open the Apps grid from the Dock or the MacosSur menu bar label.
 
-MacosSur is written in native Win32 C++ and uses Windows system components. It does not include WacOS source code or third-party Mac assets.
+MacosSur is written in native Win32 C++ and uses Windows system components. Its WacOS style appearance is an original palette and does not include WacOS source code or third-party Mac assets.
 
 ## Build
 
