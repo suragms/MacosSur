@@ -21,6 +21,8 @@ constexpr int LAUNCHER_HEIGHT = 430;
 struct Palette { COLORREF bg, card, hover, text, secondary, accent; BYTE opacity; };
 constexpr Palette CLASSIC{ RGB(24, 26, 31), RGB(39, 42, 49), RGB(53, 57, 66), RGB(246, 247, 250), RGB(164, 170, 181), RGB(69, 145, 255), 255 };
 constexpr Palette GLASS{ RGB(33, 43, 58), RGB(72, 86, 106), RGB(91, 108, 131), RGB(250, 252, 255), RGB(206, 216, 230), RGB(91, 165, 255), 232 };
+constexpr Palette LIGHT{ RGB(237, 241, 247), RGB(255, 255, 255), RGB(222, 230, 240), RGB(29, 35, 45), RGB(99, 108, 121), RGB(42, 123, 238), 245 };
+constexpr Palette MIDNIGHT{ RGB(14, 18, 27), RGB(27, 33, 45), RGB(40, 49, 66), RGB(239, 243, 250), RGB(153, 165, 184), RGB(117, 142, 255), 255 };
 
 enum Action { None, TouchKeyboard, LockScreen };
 enum DockAction { Finder, Browser, Notes, ControlCenter, Launchpad };
@@ -33,8 +35,16 @@ int g_launcherHover = -1;
 bool g_trackingMouse;
 bool g_dockTrackingMouse;
 bool g_glassTheme = true;
+int g_themeIndex = 1;
 
-const Palette& Colors() { return g_glassTheme ? GLASS : CLASSIC; }
+const Palette& Colors() {
+    switch (g_themeIndex) {
+    case 0: return LIGHT;
+    case 2: return CLASSIC;
+    case 3: return MIDNIGHT;
+    default: return GLASS;
+    }
+}
 
 RECT ButtonRect(Action action) {
     return action == TouchKeyboard ? RECT{ 20, 86, WIDTH - 20, 158 } : RECT{ 20, 170, WIDTH - 20, 242 };
@@ -273,7 +283,10 @@ void TogglePanel() {
 void ShowTrayMenu() {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 1, L"Open Control Center");
-    AppendMenuW(menu, MF_STRING | (g_glassTheme ? MF_CHECKED : 0), 3, L"MacosSur Glass theme");
+    HMENU themes = CreatePopupMenu();
+    const wchar_t* themeNames[] = { L"Light", L"Glass", L"Dark", L"Midnight" };
+    for (int i = 0; i < 4; ++i) AppendMenuW(themes, MF_STRING | (g_themeIndex == i ? MF_CHECKED : 0), 10 + i, themeNames[i]);
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(themes), L"Appearance");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 2, L"Exit MacosSur");
     POINT point{}; GetCursorPos(&point);
@@ -281,10 +294,12 @@ void ShowTrayMenu() {
     UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, g_window, nullptr);
     DestroyMenu(menu);
     if (command == 1) ShowPanel();
-    else if (command == 3) {
-        g_glassTheme = !g_glassTheme;
-        SetLayeredWindowAttributes(g_window, 0, Colors().opacity, LWA_ALPHA);
-        InvalidateRect(g_window, nullptr, FALSE);
+    else if (command >= 10 && command <= 13) {
+        g_themeIndex = static_cast<int>(command - 10);
+        g_glassTheme = g_themeIndex == 1;
+        for (HWND hwnd : { g_window, g_bar, g_dock, g_launcher }) {
+            if (hwnd) { SetLayeredWindowAttributes(hwnd, 0, Colors().opacity, LWA_ALPHA); InvalidateRect(hwnd, nullptr, FALSE); }
+        }
     }
     else if (command == 2) DestroyWindow(g_window);
 }
@@ -316,13 +331,14 @@ struct LauncherApp { const wchar_t* name; const wchar_t* command; };
 constexpr LauncherApp LAUNCHER_APPS[] = {
     { L"File Explorer", L"explorer.exe" }, { L"Microsoft Edge", L"msedge.exe" }, { L"Notepad", L"notepad.exe" },
     { L"Calculator", L"calc.exe" }, { L"Settings", L"ms-settings:" }, { L"Paint", L"mspaint.exe" },
-    { L"Task View", nullptr }, { L"Touch Keyboard", L"TabTip.exe" }, { L"Control Center", nullptr }
+    { L"Task View", nullptr }, { L"Touch Keyboard", L"TabTip.exe" }, { L"Control Center", nullptr },
+    { L"Search", nullptr }, { L"Widgets", L"ms-widgets:" }, { L"Voice Typing", nullptr }
 };
 
 RECT LauncherAppRect(int index) {
     const int col = index % 3, row = index / 3;
-    const int x = 54 + col * 184, y = 110 + row * 96;
-    return RECT{ x, y, x + 156, y + 76 };
+    const int x = 28 + col * 194, y = 104 + row * 75;
+    return RECT{ x, y, x + 172, y + 62 };
 }
 
 void PaintLauncher(HDC target) {
@@ -335,15 +351,15 @@ void PaintLauncher(HDC target) {
     Label(buffer, L"Applications", heading, 24, Colors().text, FW_SEMIBOLD);
     RECT help{ 32, 61, LAUNCHER_WIDTH - 30, 88 };
     Label(buffer, L"Launch Windows apps from MacosSur", help, 13, Colors().secondary);
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 12; ++i) {
         RECT r = LauncherAppRect(i); Rounded(buffer, r, 14, g_launcherHover == i ? Colors().hover : Colors().card);
-        RECT icon{ r.left + 12, r.top + 12, r.left + 50, r.top + 50 };
+        RECT icon{ r.left + 10, r.top + 11, r.left + 50, r.top + 51 };
         COLORREF color = i == 8 ? Colors().accent : RGB(88 + (i * 13) % 100, 130 + (i * 11) % 80, 205);
         Rounded(buffer, icon, 12, color);
         wchar_t initial[2]{ LAUNCHER_APPS[i].name[0], 0 };
         CenterLabel(buffer, initial, icon, 20, Colors().text, FW_BOLD);
-        RECT label{ r.left + 58, r.top + 4, r.right - 6, r.bottom - 4 };
-        Label(buffer, LAUNCHER_APPS[i].name, label, 13, Colors().text, FW_SEMIBOLD);
+        RECT label{ r.left + 58, r.top + 3, r.right - 4, r.bottom - 3 };
+        Label(buffer, LAUNCHER_APPS[i].name, label, 12, Colors().text, FW_SEMIBOLD);
     }
     RECT footer{ 30, LAUNCHER_HEIGHT - 31, LAUNCHER_WIDTH - 20, LAUNCHER_HEIGHT - 8 };
     Label(buffer, L"MacosSur app launcher  •  Esc to close", footer, 11, Colors().secondary);
@@ -355,19 +371,20 @@ LRESULT CALLBACK LauncherProc(HWND window, UINT message, WPARAM wParam, LPARAM l
     switch (message) {
     case WM_MOUSEMOVE: {
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) }; int hover = -1;
-        for (int i = 0; i < 9; ++i) { RECT r = LauncherAppRect(i); if (PtInRect(&r, point)) hover = i; }
+        for (int i = 0; i < 12; ++i) { RECT r = LauncherAppRect(i); if (PtInRect(&r, point)) hover = i; }
         if (hover != g_launcherHover) { g_launcherHover = hover; InvalidateRect(window, nullptr, FALSE); }
         return 0;
     }
     case WM_LBUTTONUP: {
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        for (int i = 0; i < 9; ++i) { RECT r = LauncherAppRect(i); if (!PtInRect(&r, point)) continue;
+        for (int i = 0; i < 12; ++i) { RECT r = LauncherAppRect(i); if (!PtInRect(&r, point)) continue;
             if (i == 8) ShowPanel();
-            else if (i == 6) {
+            else if (i == 6 || i == 9 || i == 11) {
+                WORD key = i == 6 ? VK_TAB : i == 9 ? 'S' : 'H';
                 INPUT keys[4]{};
                 keys[0].type = INPUT_KEYBOARD; keys[0].ki.wVk = VK_LWIN;
-                keys[1].type = INPUT_KEYBOARD; keys[1].ki.wVk = VK_TAB;
-                keys[2].type = INPUT_KEYBOARD; keys[2].ki.wVk = VK_TAB; keys[2].ki.dwFlags = KEYEVENTF_KEYUP;
+                keys[1].type = INPUT_KEYBOARD; keys[1].ki.wVk = key;
+                keys[2].type = INPUT_KEYBOARD; keys[2].ki.wVk = key; keys[2].ki.dwFlags = KEYEVENTF_KEYUP;
                 keys[3].type = INPUT_KEYBOARD; keys[3].ki.wVk = VK_LWIN; keys[3].ki.dwFlags = KEYEVENTF_KEYUP;
                 SendInput(4, keys, sizeof(INPUT));
             }
