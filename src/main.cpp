@@ -708,6 +708,42 @@ void OpenDockAction(int index) {
     }
 }
 
+struct DownloadEntry { std::wstring path, name; FILETIME modified; };
+
+void ShowDownloadsStack() {
+    PWSTR folder = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_DEFAULT, nullptr, &folder))) return;
+    std::wstring pattern = std::wstring(folder) + L"\\*";
+    std::vector<DownloadEntry> entries;
+    WIN32_FIND_DATAW data{};
+    HANDLE find = FindFirstFileW(pattern.c_str(), &data);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+            entries.push_back({ std::wstring(folder) + L"\\" + data.cFileName, data.cFileName, data.ftLastWriteTime });
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+    CoTaskMemFree(folder);
+    std::sort(entries.begin(), entries.end(), [](const DownloadEntry& a, const DownloadEntry& b) {
+        return CompareFileTime(&a.modified, &b.modified) > 0;
+    });
+    HMENU menu = CreatePopupMenu();
+    const size_t count = min(entries.size(), static_cast<size_t>(8));
+    if (!count) AppendMenuW(menu, MF_STRING | MF_GRAYED, 900, L"Downloads folder is empty");
+    for (size_t i = 0; i < count; ++i) {
+        std::wstring label = entries[i].name;
+        for (wchar_t& ch : label) if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+        size_t amp = 0; while ((amp = label.find(L'&', amp)) != std::wstring::npos) { label.insert(amp, 1, L'&'); amp += 2; }
+        AppendMenuW(menu, MF_STRING, static_cast<UINT>(1000 + i), label.c_str());
+    }
+    POINT point{}; GetCursorPos(&point);
+    SetForegroundWindow(g_window);
+    UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, g_window, nullptr);
+    DestroyMenu(menu);
+    if (command >= 1000 && command < 1000 + count) ShellExecuteW(nullptr, L"open", entries[command - 1000].path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 struct LauncherApp { const wchar_t* name; const wchar_t* command; };
 constexpr LauncherApp LAUNCHER_APPS[] = {
     { L"File Explorer", L"explorer.exe" }, { L"Microsoft Edge", L"msedge.exe" }, { L"Notepad", L"notepad.exe" },
@@ -1271,6 +1307,12 @@ LRESULT CALLBACK DockProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
     case WM_LBUTTONUP: {
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         for (int i = 0; i < 7; ++i) { RECT button = DockButton(i); if (PtInRect(&button, point)) { OpenDockAction(i); break; } }
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        RECT downloads = DockButton(Downloads);
+        if (PtInRect(&downloads, point)) ShowDownloadsStack();
         return 0;
     }
     case WM_PAINT: { PAINTSTRUCT ps{}; HDC dc = BeginPaint(window, &ps); PaintDock(dc); EndPaint(window, &ps); return 0; }
