@@ -11,6 +11,7 @@ MacosSur is an original Windows desktop shell, built from scratch with native Wi
 - Open Files, Web, Notes, Control Center, Apps, Downloads, and Recycle Bin from the Dock.
 - Show running-app indicators in the Dock; click Files, Web, or Notes to focus or minimize an existing window.
 - See the battery percentage and clock in the menu bar.
+- Open Windows network, sound, and power settings from matching menu bar status icons.
 - Open the Windows Notification Center from the menu bar clock.
 - Mirror the active classic Windows app's menu headings in the MacosSur menu bar and forward menu selections to that app.
 - Use Spotlight-style search to launch matching apps or search Windows-indexed files and folders.

@@ -315,7 +315,7 @@ void PaintBar(HDC target) {
                 SIZE extent{}; GetTextExtentPoint32W(buffer, item, static_cast<int>(wcslen(item)), &extent);
                 const int left = g_appMenuCount == 0 ? 168 : g_appMenuRects[g_appMenuCount - 1].right + 4;
                 RECT itemRect{ left, 3, left + extent.cx + 20, BAR_HEIGHT - 3 };
-                const int menuLimit = g_clipboardHistoryEnabled ? min(width - 330, width / 2 - 92) : width - 330;
+                const int menuLimit = g_clipboardHistoryEnabled ? min(width - 380, width / 2 - 92) : width - 380;
                 if (itemRect.right >= menuLimit) break;
                 g_appMenuRects[g_appMenuCount] = itemRect;
                 g_appMenuPositions[g_appMenuCount] = i;
@@ -349,12 +349,14 @@ void PaintBar(HDC target) {
     else wcscpy_s(status, L"--%");
     SYSTEMTIME now{}; GetLocalTime(&now);
     wchar_t clockText[24]{}; swprintf_s(clockText, L"%02u:%02u", now.wHour, now.wMinute);
-    RECT clock{ width - 256, 0, width - 176, BAR_HEIGHT };
+    RECT clock{ width - 370, 0, width - 300, BAR_HEIGHT };
     Label(buffer, clockText, clock, 12, Colors().text);
-    DrawSearchIcon(buffer, width - 302, BAR_HEIGHT / 2);
-    int x = width - 150;
+    DrawSearchIcon(buffer, width - 278, BAR_HEIGHT / 2);
+    DrawQuickIcon(buffer, Network, width - 245, BAR_HEIGHT / 2);
+    DrawQuickIcon(buffer, Sound, width - 213, BAR_HEIGHT / 2);
+    int x = width - 187;
     DrawBattery(buffer, x, BAR_HEIGHT / 2);
-    RECT batt{ x + 34, 0, width - 62, BAR_HEIGHT };
+    RECT batt{ x + 31, 0, width - 62, BAR_HEIGHT };
     Label(buffer, status, batt, 12, percent <= 15 ? RGB(255, 125, 125) : Colors().text, FW_MEDIUM);
     RECT cc{ width - 50, 5, width - 10, BAR_HEIGHT - 5 };
     Rounded(buffer, cc, 8, Colors().card);
@@ -584,7 +586,8 @@ void CaptureClipboardText() {
     if (data) {
         const wchar_t* text = static_cast<const wchar_t*>(GlobalLock(data));
         if (text) {
-            const size_t length = wcsnlen_s(text, 4096);
+            const size_t allocatedChars = static_cast<size_t>(GlobalSize(data) / sizeof(wchar_t));
+            const size_t length = wcsnlen_s(text, min(allocatedChars, static_cast<size_t>(4096)));
             if (length) {
                 std::wstring item(text, length);
                 auto existing = std::find(g_clipboardHistory.begin(), g_clipboardHistory.end(), item);
@@ -603,9 +606,12 @@ void SetClipboardText(const std::wstring& item) {
     HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, (item.size() + 1) * sizeof(wchar_t));
     if (memory) {
         void* data = GlobalLock(memory);
-        if (data) { memcpy(data, item.c_str(), (item.size() + 1) * sizeof(wchar_t)); GlobalUnlock(memory); }
-        EmptyClipboard();
-        if (!SetClipboardData(CF_UNICODETEXT, memory)) GlobalFree(memory);
+        if (data) {
+            memcpy(data, item.c_str(), (item.size() + 1) * sizeof(wchar_t)); GlobalUnlock(memory);
+            EmptyClipboard();
+            if (!SetClipboardData(CF_UNICODETEXT, memory)) GlobalFree(memory);
+        }
+        else GlobalFree(memory);
     }
     CloseClipboard();
 }
@@ -976,7 +982,7 @@ void PaintQuickLook(HDC target) {
     }
     else {
         RECT unsupported{ body.left + 18, body.top + 20, body.right - 18, body.bottom - 20 };
-        CenterLabel(buffer, L"No built-in preview for this file type.\nUse Open in app to view it.", unsupported, 16, Colors().secondary);
+        CenterLabel(buffer, L"Preview unavailable for this file type. Use Open in app.", unsupported, 16, Colors().secondary);
     }
     RECT open{ PREVIEW_WIDTH - 154, PREVIEW_HEIGHT - 53, PREVIEW_WIDTH - 22, PREVIEW_HEIGHT - 17 };
     Rounded(buffer, open, 10, Colors().accent);
@@ -1121,7 +1127,7 @@ LRESULT CALLBACK StageManagerProc(HWND window, UINT message, WPARAM wParam, LPAR
         for (int i = 0; i < static_cast<int>(g_stageEntries.size()); ++i) {
             RECT card = StageCard(i); if (!PtInRect(&card, point)) continue;
             HWND target = g_stageEntries[i].hwnd;
-            if (IsWindow(target)) { ShowWindow(target, SW_RESTORE); SetForegroundWindow(target); }
+            if (IsWindow(target)) { if (IsIconic(target)) ShowWindow(target, SW_RESTORE); SetForegroundWindow(target); }
             ShowWindow(window, SW_HIDE); break;
         }
         return 0;
@@ -1218,9 +1224,15 @@ LRESULT CALLBACK BarProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
         if (point.x >= client.right - 56) ShowPanel();
         else if (point.x < 160) OpenDockAction(Launchpad);
         else if (g_clipboardHistoryEnabled && point.x >= client.right / 2 - 86 && point.x <= client.right / 2 + 86) ShowClipboardMenu();
-        else if (point.x >= client.right - 322 && point.x < client.right - 282) OpenSpotlight();
-        else if (point.x >= client.right - 256 && point.x < client.right - 176)
+        else if (point.x >= client.right - 296 && point.x < client.right - 260) OpenSpotlight();
+        else if (point.x >= client.right - 370 && point.x < client.right - 300)
             ShellExecuteW(nullptr, L"open", L"ms-actioncenter:", nullptr, nullptr, SW_SHOWNORMAL);
+        else if (point.x >= client.right - 260 && point.x < client.right - 230)
+            ShellExecuteW(nullptr, L"open", L"ms-settings:network", nullptr, nullptr, SW_SHOWNORMAL);
+        else if (point.x >= client.right - 230 && point.x < client.right - 198)
+            ShellExecuteW(nullptr, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL);
+        else if (point.x >= client.right - 198 && point.x < client.right - 56)
+            ShellExecuteW(nullptr, L"open", L"ms-settings:powersleep", nullptr, nullptr, SW_SHOWNORMAL);
         else {
             for (int i = 0; i < g_appMenuCount; ++i) {
                 if (!PtInRect(&g_appMenuRects[i], point) || !g_activeApp || !IsWindow(g_activeApp)) continue;
