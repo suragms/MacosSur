@@ -431,10 +431,6 @@ void PaintBar(HDC target) {
         RECT islandLabel{ island.left + 8, island.top, island.right - 8, island.bottom };
         CenterLabel(buffer, islandText.c_str(), islandLabel, 10, Colors().text, FW_MEDIUM);
     }
-    BYTE percent = BatteryPercent();
-    wchar_t status[24]{};
-    if (percent <= 100) swprintf_s(status, L"%u%%", (unsigned)percent);
-    else wcscpy_s(status, L"--%");
     SYSTEMTIME now{}; GetLocalTime(&now);
     wchar_t clockText[24]{}; swprintf_s(clockText, L"%02u:%02u", now.wHour, now.wMinute);
     RECT clock{ width - 370, 0, width - 300, BAR_HEIGHT };
@@ -444,8 +440,6 @@ void PaintBar(HDC target) {
     DrawQuickIcon(buffer, Sound, width - 213, BAR_HEIGHT / 2);
     int x = width - 187;
     DrawBattery(buffer, x, BAR_HEIGHT / 2);
-    RECT batt{ x + 31, 0, width - 62, BAR_HEIGHT };
-    Label(buffer, status, batt, 12, percent <= 15 ? RGB(255, 125, 125) : Colors().text, FW_MEDIUM);
     RECT cc{ width - 50, 5, width - 10, BAR_HEIGHT - 5 };
     Rounded(buffer, cc, 8, Colors().card);
     for (int row = 0; row < 2; ++row) for (int col = 0; col < 2; ++col) {
