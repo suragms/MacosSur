@@ -24,6 +24,7 @@ constexpr wchar_t FINDER_CLASS_NAME[] = L"MacosSur.Finder";
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT TRAY_ID = 1;
 constexpr UINT HOTKEY_SPOTLIGHT = 0x4D53;
+constexpr UINT HOTKEY_LAUNCHPAD = 0x4D54;
 constexpr int WIDTH = 356;
 constexpr int HEIGHT = 540;
 constexpr int BAR_HEIGHT = 32;
@@ -1794,6 +1795,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         SetTimer(window, 2, 180, nullptr);
         SetTimer(window, 3, 2000, nullptr);
         RegisterHotKey(window, HOTKEY_SPOTLIGHT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE);
+        RegisterHotKey(window, HOTKEY_LAUNCHPAD, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'L');
         SetLayeredWindowAttributes(window, 0, Colors().opacity, LWA_ALPHA);
         g_tray.cbSize = sizeof(g_tray);
         g_tray.hWnd = window;
@@ -1812,6 +1814,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     case WM_HOTKEY:
         if (wParam == HOTKEY_SPOTLIGHT) OpenSpotlight();
+        else if (wParam == HOTKEY_LAUNCHPAD) OpenDockAction(Launchpad);
         return 0;
     case WM_CLIPBOARDUPDATE:
         CaptureClipboardText();
@@ -1857,6 +1860,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         KillTimer(window, 2);
         KillTimer(window, 3);
         UnregisterHotKey(window, HOTKEY_SPOTLIGHT);
+        UnregisterHotKey(window, HOTKEY_LAUNCHPAD);
         if (g_foregroundHook) { UnhookWinEvent(g_foregroundHook); g_foregroundHook = nullptr; }
         if (g_windowTitleTheme) { g_windowTitleTheme = false; RefreshWindowTitleTheme(); }
         if (g_clipboardHistoryEnabled) RemoveClipboardFormatListener(window);
