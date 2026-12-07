@@ -1969,6 +1969,70 @@ void FinderMoveEntryToTrash(HWND window, int index) {
     if (SHFileOperationW(&operation) == 0 && !operation.fAnyOperationsAborted) NavigateFinder(g_finderPath, false);
 }
 
+bool FinderCopyItemToClipboard(int index, bool cut) {
+    if (index < 0 || index >= static_cast<int>(g_finderEntries.size())) return false;
+    const std::wstring& path = g_finderEntries[index].path;
+    const size_t charCount = path.size() + 2;
+    const SIZE_T byteCount = sizeof(DROPFILES) + charCount * sizeof(wchar_t);
+    HGLOBAL files = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, byteCount);
+    if (!files) return false;
+    DROPFILES* drop = static_cast<DROPFILES*>(GlobalLock(files));
+    if (!drop) { GlobalFree(files); return false; }
+    drop->pFiles = sizeof(DROPFILES); drop->fWide = TRUE;
+    wchar_t* pathData = reinterpret_cast<wchar_t*>(reinterpret_cast<BYTE*>(drop) + sizeof(DROPFILES));
+    memcpy(pathData, path.c_str(), (path.size() + 1) * sizeof(wchar_t));
+    GlobalUnlock(files);
+    if (!OpenClipboard(g_window)) { GlobalFree(files); return false; }
+    EmptyClipboard();
+    const bool transferred = SetClipboardData(CF_HDROP, files) != nullptr;
+    if (!transferred) GlobalFree(files);
+    else {
+        const UINT effectFormat = RegisterClipboardFormatW(L"Preferred DropEffect");
+        HGLOBAL effectMemory = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+        if (effectMemory) {
+            DWORD* effect = effectFormat ? static_cast<DWORD*>(GlobalLock(effectMemory)) : nullptr;
+            if (effect) { *effect = cut ? 2u : 1u; GlobalUnlock(effectMemory); SetClipboardData(effectFormat, effectMemory); }
+            else GlobalFree(effectMemory);
+        }
+    }
+    CloseClipboard();
+    return transferred;
+}
+
+void FinderPasteClipboard(HWND window) {
+    if (g_finderPath.empty() || !OpenClipboard(g_window)) return;
+    HDROP drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
+    if (!drop) { CloseClipboard(); return; }
+    const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+    std::vector<std::wstring> paths; paths.reserve(count);
+    for (UINT i = 0; i < count; ++i) {
+        const UINT length = DragQueryFileW(drop, i, nullptr, 0);
+        std::wstring path(static_cast<size_t>(length) + 1, L'\0');
+        DragQueryFileW(drop, i, &path[0], length + 1); path.resize(length);
+        paths.push_back(std::move(path));
+    }
+    DWORD effect = 1u;
+    const UINT effectFormat = RegisterClipboardFormatW(L"Preferred DropEffect");
+    if (effectFormat) if (HGLOBAL data = static_cast<HGLOBAL>(GetClipboardData(effectFormat))) {
+        if (DWORD* value = static_cast<DWORD*>(GlobalLock(data))) { effect = *value; GlobalUnlock(data); }
+    }
+    CloseClipboard();
+    if (paths.empty()) return;
+    std::vector<wchar_t> from;
+    for (const std::wstring& path : paths) { from.insert(from.end(), path.begin(), path.end()); from.push_back(L'\0'); }
+    from.push_back(L'\0');
+    std::vector<wchar_t> to(g_finderPath.begin(), g_finderPath.end()); to.push_back(L'\0'); to.push_back(L'\0');
+    SHFILEOPSTRUCTW operation{};
+    operation.hwnd = window; operation.wFunc = (effect & 2u) ? FO_MOVE : FO_COPY;
+    operation.pFrom = from.data(); operation.pTo = to.data(); operation.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR;
+    if (SHFileOperationW(&operation) == 0 && !operation.fAnyOperationsAborted) {
+        if (effect & 2u) {
+            if (OpenClipboard(g_window)) { if (GetClipboardData(CF_HDROP) == drop) EmptyClipboard(); CloseClipboard(); }
+        }
+        NavigateFinder(g_finderPath, false);
+    }
+}
+
 int FinderEntryAtPoint(POINT point) {
     const int visibleRows = (FINDER_HEIGHT - 160) / 34;
     if (point.x < 210 || point.x >= FINDER_WIDTH - 18 || point.y < 104 || point.y >= 104 + visibleRows * 34) return -1;
@@ -2035,10 +2099,12 @@ void ShowFinderContextMenu(HWND window, int index, POINT clientPoint) {
     AppendMenuW(menu, MF_STRING, 1, entry.directory ? L"Open folder" : L"Open");
     if (!entry.directory) AppendMenuW(menu, MF_STRING, 2, L"Quick Look");
     AppendMenuW(menu, MF_STRING, 3, L"Copy Path");
+    AppendMenuW(menu, MF_STRING, 4, L"Copy Item");
+    AppendMenuW(menu, MF_STRING, 5, L"Cut Item");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 4, L"Rename");
-    AppendMenuW(menu, MF_STRING, 5, L"Move to Recycle Bin");
-    AppendMenuW(menu, MF_STRING, 6, L"Properties");
+    AppendMenuW(menu, MF_STRING, 6, L"Rename");
+    AppendMenuW(menu, MF_STRING, 7, L"Move to Recycle Bin");
+    AppendMenuW(menu, MF_STRING, 8, L"Properties");
     ClientToScreen(window, &clientPoint);
     SetForegroundWindow(window);
     const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, clientPoint.x, clientPoint.y, 0, window, nullptr);
@@ -2046,9 +2112,11 @@ void ShowFinderContextMenu(HWND window, int index, POINT clientPoint) {
     if (command == 1) FinderOpenEntry(index);
     else if (command == 2 && !entry.directory) OpenQuickLookForPath(entry.path);
     else if (command == 3) SetClipboardText(entry.path);
-    else if (command == 4) BeginFinderRename();
-    else if (command == 5) FinderMoveEntryToTrash(window, index);
-    else if (command == 6) ShellExecuteW(nullptr, L"properties", entry.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    else if (command == 4) FinderCopyItemToClipboard(index, false);
+    else if (command == 5) FinderCopyItemToClipboard(index, true);
+    else if (command == 6) BeginFinderRename();
+    else if (command == 7) FinderMoveEntryToTrash(window, index);
+    else if (command == 8) ShellExecuteW(nullptr, L"properties", entry.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 LRESULT CALLBACK FinderEditProc(HWND edit, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -2140,6 +2208,9 @@ LRESULT CALLBACK FinderProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE) ShowWindow(window, SW_HIDE);
+        else if ((GetKeyState(VK_CONTROL) & 0x8000) && wParam == 'C') FinderCopyItemToClipboard(g_finderSelected, false);
+        else if ((GetKeyState(VK_CONTROL) & 0x8000) && wParam == 'X') FinderCopyItemToClipboard(g_finderSelected, true);
+        else if ((GetKeyState(VK_CONTROL) & 0x8000) && wParam == 'V') FinderPasteClipboard(window);
         else if (wParam == VK_F5) NavigateFinder(g_finderPath, false);
         else if (wParam == VK_BACK) FinderGoUp();
         else if (wParam == VK_F2) BeginFinderRename();
