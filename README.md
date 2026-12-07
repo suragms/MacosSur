@@ -8,7 +8,7 @@ MacosSur is an original Windows desktop shell, built from scratch with native Wi
 - Lock the Windows session with the system LockWorkStation action.
 - Switch among Light, Glass, Dark, and Midnight appearances.
 - Use a Control Center with Touch Keyboard, Lock Screen, Wi-Fi, Bluetooth, display, and sound actions.
-- Open Files, Web, Notes, Control Center, Apps, Downloads, and Recycle Bin from the Dock.
+- Browse folders in MacosSur Finder; open Web, Notes, Control Center, Apps, Downloads, and Recycle Bin from the Dock.
 - Move the Dock to the bottom, left, or right edge from the notification-area menu.
 - Save the selected appearance, Dock position, Hot Corners, and title bar theme per Windows user.
 - Right-click Downloads in the Dock to open a stack of the eight most recently changed files.
@@ -34,7 +34,7 @@ Requirements: Windows 10 or 11 and Visual Studio C++ Build Tools with the Window
 
 Run `build.cmd` from this folder. The executable is written to `bin\MacosSur.exe`.
 
-Run `bin\MacosSur.exe`; the menu bar, Dock, and Control Center appear. Click the search icon in the menu bar to open Spotlight, or use Apps in the Dock / the MacosSur label to open the app grid. Spotlight launches matching apps and passes file searches to Windows Search. Use Quick Look to preview common image and text files; other file types can be opened in their default app. Stage Manager shows a selectable list of open app windows. The AI Assistant shortcut opens Microsoft Copilot in the default browser. Click the clock to open Windows Notification Center. Right-click the notification-area icon to choose an appearance, Dock position, toggle Hot Corners, theme native app title bars, enable clipboard history, open Control Center, or exit. Clipboard history is opt-in, text-only, limited to five items, and cleared when disabled or MacosSur exits; click the centered pill to restore an earlier item to the Windows clipboard. When Hot Corners are enabled: top-left opens Mission Control, top-right opens Spotlight, bottom-left opens Launchpad, and bottom-right opens Control Center. MacosSur is being expanded in stages; other WacOS feature areas are not included yet.
+Run `bin\MacosSur.exe`; the menu bar, Dock, and Control Center appear. Click Files in the Dock to browse Home, Desktop, Documents, Downloads, Pictures, and Music in Finder; enter a path in its address field to navigate directly. Click the search icon in the menu bar to open Spotlight, or use Apps in the Dock / the MacosSur label to open the app grid. Spotlight launches matching apps and passes file searches to Windows Search. Use Quick Look to preview common image and text files; other file types can be opened in their default app. Stage Manager shows a selectable list of open app windows. The AI Assistant shortcut opens Microsoft Copilot in the default browser. Click the clock to open Windows Notification Center. Right-click the notification-area icon to choose an appearance, Dock position, toggle Hot Corners, theme native app title bars, enable clipboard history, open Control Center, or exit. Clipboard history is opt-in, text-only, limited to five items, and cleared when disabled or MacosSur exits; click the centered pill to restore an earlier item to the Windows clipboard. When Hot Corners are enabled: top-left opens Mission Control, top-right opens Spotlight, bottom-left opens Launchpad, and bottom-right opens Control Center. MacosSur is being expanded in stages; other WacOS feature areas are not included yet.
 
 ## License
 

@@ -20,6 +20,7 @@ constexpr wchar_t LAUNCHER_CLASS_NAME[] = L"MacosSur.Launcher";
 constexpr wchar_t SEARCH_CLASS_NAME[] = L"MacosSur.Spotlight";
 constexpr wchar_t PREVIEW_CLASS_NAME[] = L"MacosSur.QuickLook";
 constexpr wchar_t STAGE_CLASS_NAME[] = L"MacosSur.StageManager";
+constexpr wchar_t FINDER_CLASS_NAME[] = L"MacosSur.Finder";
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT TRAY_ID = 1;
 constexpr int WIDTH = 356;
@@ -37,6 +38,8 @@ constexpr int PREVIEW_WIDTH = 760;
 constexpr int PREVIEW_HEIGHT = 560;
 constexpr int STAGE_WIDTH = 360;
 constexpr int STAGE_HEIGHT = 600;
+constexpr int FINDER_WIDTH = 940;
+constexpr int FINDER_HEIGHT = 640;
 constexpr int APP_MENU_MAX = 8;
 constexpr int MAX_STAGE_ITEMS = 9;
 struct Palette { COLORREF bg, card, hover, text, secondary, accent; BYTE opacity; };
@@ -48,14 +51,16 @@ constexpr Palette MIDNIGHT{ RGB(14, 18, 27), RGB(27, 33, 45), RGB(40, 49, 66), R
 enum Action { None, TouchKeyboard, LockScreen, Network, Bluetooth, Display, Sound };
 enum DockAction { Finder, Browser, Notes, ControlCenter, Launchpad, Downloads, Trash };
 HWND g_window;
-HWND g_bar, g_dock, g_launcher, g_searchWindow, g_searchEdit, g_searchHint, g_previewWindow, g_stageWindow;
+HWND g_bar, g_dock, g_launcher, g_searchWindow, g_searchEdit, g_searchHint, g_previewWindow, g_stageWindow, g_finderWindow, g_finderAddress;
 HWND g_activeApp;
 HWINEVENTHOOK g_foregroundHook;
 RECT g_appMenuRects[APP_MENU_MAX]{};
 int g_appMenuPositions[APP_MENU_MAX]{};
 int g_appMenuCount;
 WNDPROC g_searchEditOriginalProc;
+WNDPROC g_finderEditOriginalProc;
 HBRUSH g_searchEditBrush;
+HBRUSH g_finderEditBrush;
 ULONG_PTR g_gdiplusToken;
 Gdiplus::Image* g_previewImage;
 std::wstring g_previewPath;
@@ -81,6 +86,14 @@ std::wstring g_configPath;
 struct StageEntry { HWND hwnd; std::wstring title, app; };
 std::vector<StageEntry> g_stageEntries;
 int g_stageHover = -1;
+struct FinderEntry { std::wstring name, path; bool directory; ULONGLONG size; FILETIME modified; };
+std::vector<FinderEntry> g_finderEntries;
+std::vector<std::wstring> g_finderHistory;
+int g_finderHistoryIndex = -1;
+std::wstring g_finderPath;
+int g_finderScroll = 0;
+int g_finderSelected = -1;
+int g_finderHover = -1;
 
 const Palette& Colors() {
     switch (g_themeIndex) {
@@ -491,6 +504,7 @@ bool ActivateOrToggleDockApp(int index) {
 }
 
 void OpenDockAction(int index);
+void OpenFinder();
 
 void PaintDock(HDC target) {
     RECT client{}; GetClientRect(g_dock, &client);
@@ -514,7 +528,7 @@ void PaintDock(HDC target) {
         CenterLabel(buffer, marks[i], mark, i == 3 ? 10 : 18, Colors().text, FW_BOLD);
         RECT caption{ r.left - 6, r.top + 36, r.right + 6, r.bottom };
         CenterLabel(buffer, names[i], caption, 10, Colors().secondary);
-        bool running = i == ControlCenter ? IsWindowVisible(g_window) : i == Launchpad ? IsWindowVisible(g_launcher) :
+        bool running = i == Finder ? IsWindowVisible(g_finderWindow) : i == ControlCenter ? IsWindowVisible(g_window) : i == Launchpad ? IsWindowVisible(g_launcher) :
             i == Browser ? ProcessNameIsRunning(processes, L"msedge.exe") || ProcessNameIsRunning(processes, L"chrome.exe") || ProcessNameIsRunning(processes, L"brave.exe") :
             i == Notes ? ProcessNameIsRunning(processes, L"notepad.exe") : ProcessNameIsRunning(processes, L"explorer.exe");
         if (running) {
@@ -714,13 +728,18 @@ void ShowTrayMenu() {
         g_themeIndex = static_cast<int>(command - 10);
         g_glassTheme = g_themeIndex == 1;
         SavePreference(L"Appearance", L"Theme", g_themeIndex);
-        for (HWND hwnd : { g_window, g_bar, g_dock, g_launcher, g_searchWindow, g_previewWindow, g_stageWindow }) {
+        for (HWND hwnd : { g_window, g_bar, g_dock, g_launcher, g_searchWindow, g_previewWindow, g_stageWindow, g_finderWindow }) {
             if (hwnd) { SetLayeredWindowAttributes(hwnd, 0, Colors().opacity, LWA_ALPHA); InvalidateRect(hwnd, nullptr, FALSE); }
         }
         if (g_searchWindow) {
             if (g_searchEditBrush) DeleteObject(g_searchEditBrush);
             g_searchEditBrush = CreateSolidBrush(Colors().card);
             InvalidateRect(g_searchEdit, nullptr, TRUE);
+        }
+        if (g_finderWindow) {
+            if (g_finderEditBrush) DeleteObject(g_finderEditBrush);
+            g_finderEditBrush = CreateSolidBrush(Colors().card);
+            InvalidateRect(g_finderAddress, nullptr, TRUE);
         }
         if (g_windowTitleTheme) RefreshWindowTitleTheme();
     }
@@ -729,9 +748,9 @@ void ShowTrayMenu() {
 }
 
 void OpenDockAction(int index) {
+    if (index == Finder) { OpenFinder(); return; }
     if (ActivateOrToggleDockApp(index)) return;
-    if (index == Finder) ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
-    else if (index == Browser) {
+    if (index == Browser) {
         HINSTANCE result = ShellExecuteW(nullptr, L"open", L"msedge.exe", nullptr, nullptr, SW_SHOWNORMAL);
         if ((INT_PTR)result <= 32) ShellExecuteW(nullptr, L"open", L"https://www.bing.com", nullptr, nullptr, SW_SHOWNORMAL);
     }
@@ -1247,6 +1266,245 @@ void OpenStageManager() {
     }
 }
 
+std::wstring FinderKnownPath(const KNOWNFOLDERID& id) {
+    PWSTR path = nullptr;
+    if (FAILED(SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &path))) return {};
+    std::wstring result(path); CoTaskMemFree(path); return result;
+}
+
+void NavigateFinder(const std::wstring& path, bool addHistory = true) {
+    DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) return;
+    if (addHistory) {
+        if (g_finderHistoryIndex + 1 < static_cast<int>(g_finderHistory.size())) g_finderHistory.resize(g_finderHistoryIndex + 1);
+        g_finderHistory.push_back(path); g_finderHistoryIndex = static_cast<int>(g_finderHistory.size()) - 1;
+    }
+    g_finderPath = path; g_finderScroll = 0; g_finderSelected = -1;
+    if (g_finderAddress) SetWindowTextW(g_finderAddress, path.c_str());
+    g_finderEntries.clear();
+    std::wstring pattern = path;
+    if (pattern.back() != L'\\') pattern += L'\\';
+    pattern += L'*';
+    WIN32_FIND_DATAW data{};
+    HANDLE find = FindFirstFileW(pattern.c_str(), &data);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+            const bool directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM) continue;
+            ULONGLONG size = (static_cast<ULONGLONG>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+            g_finderEntries.push_back({ data.cFileName, path + (path.back() == L'\\' ? L"" : L"\\") + data.cFileName, directory, size, data.ftLastWriteTime });
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+    std::sort(g_finderEntries.begin(), g_finderEntries.end(), [](const FinderEntry& a, const FinderEntry& b) {
+        if (a.directory != b.directory) return a.directory;
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+    if (g_finderWindow) InvalidateRect(g_finderWindow, nullptr, TRUE);
+}
+
+std::wstring FinderSizeText(ULONGLONG size) {
+    wchar_t text[48]{};
+    if (size < 1024) swprintf_s(text, L"%llu B", size);
+    else if (size < 1024ULL * 1024) swprintf_s(text, L"%.1f KB", size / 1024.0);
+    else if (size < 1024ULL * 1024 * 1024) swprintf_s(text, L"%.1f MB", size / (1024.0 * 1024.0));
+    else swprintf_s(text, L"%.1f GB", size / (1024.0 * 1024.0 * 1024.0));
+    return text;
+}
+
+RECT FinderRowRect(int index) {
+    const int row = index - g_finderScroll;
+    const int top = 104 + row * 34;
+    return RECT{ 210, top, FINDER_WIDTH - 18, top + 32 };
+}
+
+void PaintFinder(HDC target) {
+    RECT client{ 0, 0, FINDER_WIDTH, FINDER_HEIGHT };
+    HDC buffer = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, FINDER_WIDTH, FINDER_HEIGHT);
+    HGDIOBJ oldBitmap = SelectObject(buffer, bitmap);
+    HBRUSH bg = CreateSolidBrush(Colors().bg); FillRect(buffer, &client, bg); DeleteObject(bg);
+    RECT title{ 24, 14, FINDER_WIDTH - 62, 44 };
+    Label(buffer, L"Finder", title, 20, Colors().text, FW_SEMIBOLD);
+    RECT close{ FINDER_WIDTH - 46, 10, FINDER_WIDTH - 16, 42 };
+    CenterLabel(buffer, L"×", close, 22, Colors().secondary);
+    RECT back{ 18, 52, 56, 86 }; Rounded(buffer, back, 9, Colors().card); CenterLabel(buffer, L"‹", back, 24, Colors().text);
+    RECT up{ 62, 52, 100, 86 }; Rounded(buffer, up, 9, Colors().card); CenterLabel(buffer, L"↑", up, 18, Colors().text);
+    RECT sidebar{ 12, 96, 190, FINDER_HEIGHT - 42 }; Rounded(buffer, sidebar, 12, Colors().card);
+    const wchar_t* locations[] = { L"Home", L"Desktop", L"Documents", L"Downloads", L"Pictures", L"Music" };
+    const KNOWNFOLDERID* ids[] = { &FOLDERID_Profile, &FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Downloads, &FOLDERID_Pictures, &FOLDERID_Music };
+    for (int i = 0; i < 6; ++i) {
+        RECT item{ 20, 108 + i * 40, 182, 142 + i * 40 };
+        if (g_finderHover == -i - 2) Rounded(buffer, item, 8, Colors().hover);
+        RECT icon{ item.left + 8, item.top + 7, item.left + 28, item.top + 27 };
+        Rounded(buffer, icon, 6, Colors().accent);
+        RECT label{ item.left + 36, item.top, item.right - 6, item.bottom };
+        Label(buffer, locations[i], label, 12, Colors().text, i == 0 ? FW_SEMIBOLD : FW_NORMAL);
+        (void)ids;
+    }
+    RECT header{ 212, 91, FINDER_WIDTH - 18, 102 };
+    SetBkMode(buffer, TRANSPARENT); SetTextColor(buffer, Colors().secondary);
+    RECT nameHead{ 232, 88, 590, 104 }; Label(buffer, L"Name", nameHead, 10, Colors().secondary, FW_SEMIBOLD);
+    RECT typeHead{ 596, 88, 710, 104 }; Label(buffer, L"Kind", typeHead, 10, Colors().secondary, FW_SEMIBOLD);
+    RECT sizeHead{ 716, 88, 830, 104 }; Label(buffer, L"Size", sizeHead, 10, Colors().secondary, FW_SEMIBOLD);
+    (void)header;
+    const int visibleRows = (FINDER_HEIGHT - 160) / 34;
+    if (g_finderEntries.empty()) {
+        RECT empty{ 224, 130, FINDER_WIDTH - 20, 165 };
+        Label(buffer, L"This folder is empty", empty, 14, Colors().secondary);
+    }
+    for (int row = 0; row < visibleRows && g_finderScroll + row < static_cast<int>(g_finderEntries.size()); ++row) {
+        int index = g_finderScroll + row;
+        const FinderEntry& entry = g_finderEntries[index];
+        RECT rect = FinderRowRect(index);
+        if (g_finderSelected == index) Rounded(buffer, rect, 8, Colors().accent);
+        else if (g_finderHover == index) Rounded(buffer, rect, 8, Colors().hover);
+        RECT icon{ rect.left + 7, rect.top + 5, rect.left + 27, rect.top + 25 };
+        Rounded(buffer, icon, 5, entry.directory ? RGB(238, 187, 88) : RGB(115, 163, 211));
+        RECT name{ rect.left + 36, rect.top, 584, rect.bottom };
+        Label(buffer, entry.name.c_str(), name, 12, Colors().text, entry.directory ? FW_SEMIBOLD : FW_NORMAL);
+        RECT kind{ 596, rect.top, 710, rect.bottom };
+        Label(buffer, entry.directory ? L"Folder" : L"File", kind, 11, Colors().secondary);
+        RECT size{ 716, rect.top, 830, rect.bottom };
+        std::wstring sizeText = entry.directory ? L"—" : FinderSizeText(entry.size);
+        Label(buffer, sizeText.c_str(), size, 11, Colors().secondary);
+    }
+    RECT footer{ 22, FINDER_HEIGHT - 30, FINDER_WIDTH - 20, FINDER_HEIGHT - 8 };
+    wchar_t count[64]{}; swprintf_s(count, L"%u items", static_cast<unsigned>(g_finderEntries.size()));
+    Label(buffer, count, footer, 11, Colors().secondary);
+    BitBlt(target, 0, 0, FINDER_WIDTH, FINDER_HEIGHT, buffer, 0, 0, SRCCOPY);
+    SelectObject(buffer, oldBitmap); DeleteObject(bitmap); DeleteDC(buffer);
+}
+
+void FinderGoUp() {
+    if (g_finderPath.empty()) return;
+    std::wstring parent = g_finderPath;
+    while (parent.size() > 3 && parent.back() == L'\\') parent.pop_back();
+    size_t slash = parent.find_last_of(L'\\');
+    if (slash != std::wstring::npos && slash > 2) NavigateFinder(parent.substr(0, slash));
+}
+
+void FinderOpenEntry(int index) {
+    if (index < 0 || index >= static_cast<int>(g_finderEntries.size())) return;
+    const FinderEntry entry = g_finderEntries[index];
+    if (entry.directory) NavigateFinder(entry.path);
+    else ShellExecuteW(nullptr, L"open", entry.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+LRESULT CALLBACK FinderEditProc(HWND edit, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_KEYDOWN && (wParam == VK_RETURN || wParam == VK_ESCAPE)) {
+        SendMessageW(GetParent(edit), WM_APP + 3, wParam, 0); return 0;
+    }
+    return CallWindowProcW(g_finderEditOriginalProc, edit, message, wParam, lParam);
+}
+
+LRESULT CALLBACK FinderProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_CREATE: {
+        g_finderAddress = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+            214, 54, FINDER_WIDTH - 236, 30, window, reinterpret_cast<HMENU>(1), GetModuleHandleW(nullptr), nullptr);
+        HFONT font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Variable");
+        SendMessageW(g_finderAddress, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        g_finderEditBrush = CreateSolidBrush(Colors().card);
+        g_finderEditOriginalProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_finderAddress, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(FinderEditProc)));
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        POINT p{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) }; int hover = -1;
+        for (int i = 0; i < 6; ++i) { RECT item{ 20, 108 + i * 40, 182, 142 + i * 40 }; if (PtInRect(&item, p)) hover = -i - 2; }
+        if (p.x >= 210 && p.y >= 104) {
+            int row = (p.y - 104) / 34 + g_finderScroll;
+            if (row >= 0 && row < static_cast<int>(g_finderEntries.size())) hover = row;
+        }
+        if (hover != g_finderHover) { g_finderHover = hover; InvalidateRect(window, nullptr, FALSE); }
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        const int direction = GET_WHEEL_DELTA_WPARAM(wParam) < 0 ? 1 : -1;
+        const int visible = (FINDER_HEIGHT - 160) / 34;
+        g_finderScroll = max(0, min(static_cast<int>(g_finderEntries.size()) - visible, g_finderScroll + direction * 3));
+        InvalidateRect(window, nullptr, FALSE); return 0;
+    }
+    case WM_LBUTTONUP: {
+        POINT p{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        RECT close{ FINDER_WIDTH - 46, 10, FINDER_WIDTH - 16, 42 };
+        RECT back{ 18, 52, 56, 86 }, up{ 62, 52, 100, 86 };
+        if (PtInRect(&close, p)) { ShowWindow(window, SW_HIDE); return 0; }
+        if (PtInRect(&back, p) && g_finderHistoryIndex > 0) { --g_finderHistoryIndex; NavigateFinder(g_finderHistory[g_finderHistoryIndex], false); return 0; }
+        if (PtInRect(&up, p)) { FinderGoUp(); return 0; }
+        for (int i = 0; i < 6; ++i) {
+            RECT item{ 20, 108 + i * 40, 182, 142 + i * 40 };
+            if (PtInRect(&item, p)) {
+                const KNOWNFOLDERID* ids[] = { &FOLDERID_Profile, &FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Downloads, &FOLDERID_Pictures, &FOLDERID_Music };
+                NavigateFinder(FinderKnownPath(*ids[i])); return 0;
+            }
+        }
+        if (p.x >= 210 && p.y >= 104) {
+            int index = (p.y - 104) / 34 + g_finderScroll;
+            if (index >= 0 && index < static_cast<int>(g_finderEntries.size())) { g_finderSelected = index; InvalidateRect(window, nullptr, FALSE); }
+        }
+        return 0;
+    }
+    case WM_LBUTTONDBLCLK: {
+        POINT p{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        if (p.x >= 210 && p.y >= 104) FinderOpenEntry((p.y - 104) / 34 + g_finderScroll);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wParam) == 1 && HIWORD(wParam) == EN_KILLFOCUS) SetWindowTextW(g_finderAddress, g_finderPath.c_str());
+        return 0;
+    case WM_APP + 3:
+        if (wParam == VK_RETURN) {
+            int length = GetWindowTextLengthW(g_finderAddress);
+            std::wstring path(static_cast<size_t>(length) + 1, L'\0');
+            GetWindowTextW(g_finderAddress, &path[0], length + 1); path.resize(length);
+            NavigateFinder(path);
+        }
+        else if (wParam == VK_ESCAPE) SetWindowTextW(g_finderAddress, g_finderPath.c_str());
+        return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) ShowWindow(window, SW_HIDE);
+        else if (wParam == VK_F5) NavigateFinder(g_finderPath, false);
+        else if (wParam == VK_BACK) FinderGoUp();
+        return 0;
+    case WM_CTLCOLOREDIT:
+        SetTextColor(reinterpret_cast<HDC>(wParam), Colors().text); SetBkColor(reinterpret_cast<HDC>(wParam), Colors().card);
+        return reinterpret_cast<LRESULT>(g_finderEditBrush);
+    case WM_PAINT: { PAINTSTRUCT ps{}; HDC dc = BeginPaint(window, &ps); PaintFinder(dc); EndPaint(window, &ps); return 0; }
+    case WM_ACTIVATE: if (LOWORD(wParam) == WA_INACTIVE) ShowWindow(window, SW_HIDE); return 0;
+    case WM_CLOSE: ShowWindow(window, SW_HIDE); return 0;
+    case WM_DESTROY:
+        if (g_finderAddress) { HFONT font = reinterpret_cast<HFONT>(SendMessageW(g_finderAddress, WM_GETFONT, 0, 0)); if (font) DeleteObject(font); }
+        if (g_finderEditBrush) { DeleteObject(g_finderEditBrush); g_finderEditBrush = nullptr; }
+        g_finderAddress = nullptr; g_finderWindow = nullptr; return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+void OpenFinder() {
+    if (g_finderPath.empty()) {
+        g_finderPath = FinderKnownPath(FOLDERID_Downloads);
+        if (g_finderPath.empty()) g_finderPath = FinderKnownPath(FOLDERID_Profile);
+    }
+    if (!g_finderWindow || !IsWindow(g_finderWindow)) {
+        HMONITOR monitor = MonitorFromWindow(g_bar, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO info{ sizeof(info) }; GetMonitorInfoW(monitor, &info);
+        int x = info.rcMonitor.left + ((info.rcMonitor.right - info.rcMonitor.left) - FINDER_WIDTH) / 2;
+        int y = info.rcMonitor.top + ((info.rcMonitor.bottom - info.rcMonitor.top) - FINDER_HEIGHT) / 2;
+        g_finderWindow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, FINDER_CLASS_NAME,
+            L"MacosSur Finder", WS_POPUP, x, y, FINDER_WIDTH, FINDER_HEIGHT, nullptr, nullptr,
+            GetModuleHandleW(nullptr), nullptr);
+        if (g_finderWindow) SetWindowRgn(g_finderWindow, CreateRoundRectRgn(0, 0, FINDER_WIDTH + 1, FINDER_HEIGHT + 1, 18, 18), TRUE);
+    }
+    if (g_finderWindow) {
+        NavigateFinder(g_finderPath, g_finderHistory.empty());
+        SetLayeredWindowAttributes(g_finderWindow, 0, Colors().opacity, LWA_ALPHA);
+        ShowWindow(g_finderWindow, SW_SHOWNORMAL); SetForegroundWindow(g_finderWindow);
+    }
+}
+
 void PaintLauncher(HDC target) {
     RECT client{ 0, 0, LAUNCHER_WIDTH, LAUNCHER_HEIGHT };
     HDC buffer = CreateCompatibleDC(target);
@@ -1442,6 +1700,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (g_searchWindow) DestroyWindow(g_searchWindow);
         if (g_previewWindow) DestroyWindow(g_previewWindow);
         if (g_stageWindow) DestroyWindow(g_stageWindow);
+        if (g_finderWindow) DestroyWindow(g_finderWindow);
         if (g_bar) { DestroyWindow(g_bar); g_bar = nullptr; }
         if (g_dock) { DestroyWindow(g_dock); g_dock = nullptr; }
         Shell_NotifyIconW(NIM_DELETE, &g_tray);
@@ -1482,6 +1741,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     WNDCLASSEXW stageClass{ sizeof(stageClass) };
     stageClass.lpfnWndProc = StageManagerProc; stageClass.hInstance = instance; stageClass.hCursor = LoadCursorW(nullptr, IDC_ARROW); stageClass.lpszClassName = STAGE_CLASS_NAME;
     if (!RegisterClassExW(&stageClass)) return 10;
+    WNDCLASSEXW finderClass{ sizeof(finderClass) };
+    finderClass.style = CS_DBLCLKS; finderClass.lpfnWndProc = FinderProc; finderClass.hInstance = instance; finderClass.hCursor = LoadCursorW(nullptr, IDC_ARROW); finderClass.lpszClassName = FINDER_CLASS_NAME;
+    if (!RegisterClassExW(&finderClass)) return 11;
 
     HWND initialForeground = GetForegroundWindow();
     DWORD foregroundPid = 0; if (initialForeground) GetWindowThreadProcessId(initialForeground, &foregroundPid);
