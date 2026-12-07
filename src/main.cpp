@@ -81,6 +81,7 @@ bool g_hotCorners = false;
 bool g_cornerTriggered = false;
 bool g_windowTitleTheme = false;
 bool g_clipboardHistoryEnabled = false;
+bool g_startOnLogin = false;
 int g_activeCorner = -1;
 int g_themeIndex = 1;
 struct WindowTitleState { HWND hwnd; DWORD processId; BOOL dark; COLORREF caption, text; bool hasDark, hasCaption, hasText; };
@@ -109,6 +110,39 @@ const Palette& Colors() {
     }
 }
 
+std::wstring CurrentExecutableCommand() {
+    wchar_t path[MAX_PATH]{};
+    DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!length || length >= MAX_PATH) return L"";
+    return std::wstring(L"\"") + path + L"\"";
+}
+
+bool IsAutoStartEnabled() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return false;
+    wchar_t value[MAX_PATH + 2]{}; DWORD type = 0, bytes = sizeof(value);
+    const LONG result = RegQueryValueExW(key, L"MacosSur", nullptr, &type, reinterpret_cast<BYTE*>(value), &bytes);
+    RegCloseKey(key);
+    return result == ERROR_SUCCESS && type == REG_SZ && _wcsicmp(value, CurrentExecutableCommand().c_str()) == 0;
+}
+
+bool SetAutoStartEnabled(bool enabled) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
+    LONG result = ERROR_SUCCESS;
+    if (enabled) {
+        const std::wstring command = CurrentExecutableCommand();
+        if (command.empty()) { RegCloseKey(key); return false; }
+        result = RegSetValueExW(key, L"MacosSur", 0, REG_SZ, reinterpret_cast<const BYTE*>(command.c_str()), static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
+    }
+    else {
+        result = RegDeleteValueW(key, L"MacosSur");
+        if (result == ERROR_FILE_NOT_FOUND) result = ERROR_SUCCESS;
+    }
+    RegCloseKey(key);
+    return result == ERROR_SUCCESS;
+}
+
 void LoadPreferences() {
     wchar_t localAppData[MAX_PATH]{};
     if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, localAppData))) return;
@@ -122,6 +156,7 @@ void LoadPreferences() {
     if (g_dockPosition < 0 || g_dockPosition > 2) g_dockPosition = 0;
     g_hotCorners = GetPrivateProfileIntW(L"Desktop", L"HotCorners", 0, g_configPath.c_str()) != 0;
     g_windowTitleTheme = GetPrivateProfileIntW(L"Desktop", L"WindowTitleTheme", 0, g_configPath.c_str()) != 0;
+    g_startOnLogin = IsAutoStartEnabled();
 }
 
 void SavePreference(const wchar_t* section, const wchar_t* key, int value) {
@@ -714,6 +749,7 @@ void ShowTrayMenu() {
     AppendMenuW(menu, MF_STRING | (g_hotCorners ? MF_CHECKED : 0), 4, L"Enable Hot Corners");
     AppendMenuW(menu, MF_STRING | (g_windowTitleTheme ? MF_CHECKED : 0), 5, L"Theme window title bars");
     AppendMenuW(menu, MF_STRING | (g_clipboardHistoryEnabled ? MF_CHECKED : 0), 6, L"Clipboard history (text)");
+    AppendMenuW(menu, MF_STRING | (g_startOnLogin ? MF_CHECKED : 0), 7, L"Start MacosSur at sign-in (this EXE location)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 2, L"Exit MacosSur");
     POINT point{}; GetCursorPos(&point);
@@ -728,6 +764,11 @@ void ShowTrayMenu() {
         if (g_clipboardHistoryEnabled) AddClipboardFormatListener(g_window);
         else { RemoveClipboardFormatListener(g_window); g_clipboardHistory.clear(); }
         if (g_bar) InvalidateRect(g_bar, nullptr, FALSE);
+    }
+    else if (command == 7) {
+        const bool enabled = !g_startOnLogin;
+        if (SetAutoStartEnabled(enabled)) g_startOnLogin = enabled;
+        else MessageBoxW(g_window, L"Windows could not update MacosSur's per-user sign-in setting.", L"MacosSur", MB_OK | MB_ICONERROR);
     }
     else if (command >= 10 && command <= 14) {
         g_themeIndex = static_cast<int>(command - 10);
