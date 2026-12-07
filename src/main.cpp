@@ -21,7 +21,7 @@ constexpr wchar_t PREVIEW_CLASS_NAME[] = L"MacosSur.QuickLook";
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT TRAY_ID = 1;
 constexpr int WIDTH = 356;
-constexpr int HEIGHT = 268;
+constexpr int HEIGHT = 480;
 constexpr int BAR_HEIGHT = 32;
 constexpr int DOCK_WIDTH = 510;
 constexpr int DOCK_HEIGHT = 78;
@@ -37,7 +37,7 @@ constexpr Palette GLASS{ RGB(33, 43, 58), RGB(72, 86, 106), RGB(91, 108, 131), R
 constexpr Palette LIGHT{ RGB(237, 241, 247), RGB(255, 255, 255), RGB(222, 230, 240), RGB(29, 35, 45), RGB(99, 108, 121), RGB(42, 123, 238), 245 };
 constexpr Palette MIDNIGHT{ RGB(14, 18, 27), RGB(27, 33, 45), RGB(40, 49, 66), RGB(239, 243, 250), RGB(153, 165, 184), RGB(117, 142, 255), 255 };
 
-enum Action { None, TouchKeyboard, LockScreen };
+enum Action { None, TouchKeyboard, LockScreen, Network, Bluetooth, Display, Sound };
 enum DockAction { Finder, Browser, Notes, ControlCenter, Launchpad };
 HWND g_window;
 HWND g_bar, g_dock, g_launcher, g_searchWindow, g_searchEdit, g_searchHint, g_previewWindow;
@@ -72,7 +72,33 @@ const Palette& Colors() {
 }
 
 RECT ButtonRect(Action action) {
-    return action == TouchKeyboard ? RECT{ 20, 86, WIDTH - 20, 158 } : RECT{ 20, 170, WIDTH - 20, 242 };
+    const int row = static_cast<int>(action) - static_cast<int>(TouchKeyboard);
+    const int top = 84 + row * 60;
+    return RECT{ 20, top, WIDTH - 20, top + 56 };
+}
+
+const wchar_t* ActionTitle(Action action) {
+    switch (action) {
+    case TouchKeyboard: return L"Touch Keyboard";
+    case LockScreen: return L"Lock Screen";
+    case Network: return L"Wi-Fi and network settings";
+    case Bluetooth: return L"Bluetooth settings";
+    case Display: return L"Display settings";
+    case Sound: return L"Sound settings";
+    default: return L"";
+    }
+}
+
+const wchar_t* ActionSubtitle(Action action) {
+    switch (action) {
+    case TouchKeyboard: return L"Open the Windows touch keyboard";
+    case LockScreen: return L"Lock this Windows session";
+    case Network: return L"Manage Wi-Fi and network connections";
+    case Bluetooth: return L"Connect or manage Bluetooth devices";
+    case Display: return L"Resolution, brightness, and displays";
+    case Sound: return L"Output devices, input, and volume";
+    default: return L"";
+    }
 }
 
 void Rounded(HDC dc, const RECT& r, int radius, COLORREF color) {
@@ -136,6 +162,36 @@ void DrawLock(HDC dc, int x, int y) {
     SelectObject(dc, oldPen); DeleteObject(pen);
 }
 
+void DrawQuickIcon(HDC dc, Action action, int x, int y) {
+    if (action == TouchKeyboard) { DrawKeyboard(dc, x, y); return; }
+    if (action == LockScreen) { DrawLock(dc, x, y - 1); return; }
+    HPEN pen = CreatePen(PS_SOLID, 2, Colors().text);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+    if (action == Network) {
+        Arc(dc, x - 12, y - 9, x + 12, y + 15, x - 12, y + 15, x + 12, y + 15);
+        Arc(dc, x - 7, y - 4, x + 7, y + 10, x - 7, y + 10, x + 7, y + 10);
+        SelectObject(dc, GetStockObject(DC_BRUSH)); SetDCBrushColor(dc, Colors().text);
+        Ellipse(dc, x - 2, y + 7, x + 2, y + 11);
+    }
+    else if (action == Bluetooth) {
+        MoveToEx(dc, x, y - 13, nullptr); LineTo(dc, x, y + 13);
+        MoveToEx(dc, x, y - 13, nullptr); LineTo(dc, x + 9, y - 5); LineTo(dc, x - 8, y + 7);
+        MoveToEx(dc, x, y + 13, nullptr); LineTo(dc, x + 9, y + 5); LineTo(dc, x - 8, y - 7);
+    }
+    else if (action == Display) {
+        RoundRect(dc, x - 14, y - 10, x + 14, y + 8, 3, 3);
+        MoveToEx(dc, x, y + 8, nullptr); LineTo(dc, x, y + 13);
+        MoveToEx(dc, x - 7, y + 13, nullptr); LineTo(dc, x + 7, y + 13);
+    }
+    else if (action == Sound) {
+        POINT speaker[] = { {x - 13,y - 5},{x - 7,y - 5},{x + 1,y - 12},{x + 1,y + 12},{x - 7,y + 5},{x - 13,y + 5} };
+        Polygon(dc, speaker, 6);
+        Arc(dc, x - 5, y - 11, x + 15, y + 11, x + 3, y - 11, x + 3, y + 11);
+    }
+    SelectObject(dc, oldBrush); SelectObject(dc, oldPen); DeleteObject(pen);
+}
+
 void Paint(HDC target) {
     RECT client{ 0, 0, WIDTH, HEIGHT };
     HDC buffer = CreateCompatibleDC(target);
@@ -148,9 +204,9 @@ void Paint(HDC target) {
     RECT header{ 22, 16, WIDTH - 22, 48 };
     Label(buffer, L"Control Center", header, 22, Colors().text, FW_SEMIBOLD);
     RECT caption{ 23, 48, WIDTH - 22, 72 };
-    Label(buffer, L"Quick actions", caption, 13, Colors().secondary);
+    Label(buffer, L"Quick actions and system settings", caption, 13, Colors().secondary);
 
-    for (Action action : { TouchKeyboard, LockScreen }) {
+    for (Action action : { TouchKeyboard, LockScreen, Network, Bluetooth, Display, Sound }) {
         RECT r = ButtonRect(action);
         Rounded(buffer, r, 16, g_hover == action ? Colors().hover : Colors().card);
         int cx = r.left + 31, cy = (r.top + r.bottom) / 2;
@@ -159,13 +215,12 @@ void Paint(HDC target) {
         HGDIOBJ old = SelectObject(buffer, accent);
         RoundRect(buffer, iconBg.left, iconBg.top, iconBg.right, iconBg.bottom, 14, 14);
         SelectObject(buffer, old); DeleteObject(accent);
-        if (action == TouchKeyboard) DrawKeyboard(buffer, cx, cy);
-        else DrawLock(buffer, cx, cy - 1);
+        DrawQuickIcon(buffer, action, cx, cy);
 
-        RECT title{ r.left + 66, r.top + 12, r.right - 14, r.top + 39 };
-        RECT subtitle{ r.left + 66, r.top + 38, r.right - 14, r.top + 62 };
-        Label(buffer, action == TouchKeyboard ? L"Touch Keyboard" : L"Lock Screen", title, 16, Colors().text, FW_SEMIBOLD);
-        Label(buffer, action == TouchKeyboard ? L"Open the Windows touch keyboard" : L"Lock this Windows session", subtitle, 12, Colors().secondary);
+        RECT title{ r.left + 66, r.top + 4, r.right - 14, r.top + 29 };
+        RECT subtitle{ r.left + 66, r.top + 27, r.right - 14, r.top + 51 };
+        Label(buffer, ActionTitle(action), title, 15, Colors().text, FW_SEMIBOLD);
+        Label(buffer, ActionSubtitle(action), subtitle, 11, Colors().secondary);
     }
 
     RECT footer{ 22, HEIGHT - 23, WIDTH - 22, HEIGHT - 5 };
@@ -278,7 +333,7 @@ void PaintDock(HDC target) {
 }
 
 Action HitTest(POINT point) {
-    for (Action action : { TouchKeyboard, LockScreen }) {
+    for (Action action : { TouchKeyboard, LockScreen, Network, Bluetooth, Display, Sound }) {
         RECT r = ButtonRect(action);
         if (PtInRect(&r, point)) return action;
     }
@@ -295,6 +350,14 @@ void OpenTouchKeyboard() {
         }
     }
     ShellExecuteW(nullptr, L"open", L"TabTip.exe", nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void OpenSystemAction(Action action) {
+    const wchar_t* uri = action == Network ? L"ms-settings:network-wifi" :
+        action == Bluetooth ? L"ms-settings:bluetooth" :
+        action == Display ? L"ms-settings:display" :
+        action == Sound ? L"ms-settings:sound" : nullptr;
+    if (uri) ShellExecuteW(nullptr, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 void HidePanel() { ShowWindow(g_window, SW_HIDE); }
@@ -899,6 +962,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         Action action = HitTest(point);
         if (action == TouchKeyboard) { HidePanel(); OpenTouchKeyboard(); }
         else if (action == LockScreen) { HidePanel(); LockWorkStation(); }
+        else if (action >= Network && action <= Sound) { HidePanel(); OpenSystemAction(action); }
         return 0;
     }
     case WM_ACTIVATE:

@@ -7,7 +7,7 @@ MacosSur is an original Windows desktop shell, built from scratch with native Wi
 - Open the Windows touch keyboard from the notification area.
 - Lock the Windows session with the system LockWorkStation action.
 - Switch among Light, Glass, Dark, and Midnight appearances.
-- Use a Control Center with Touch Keyboard and Lock Screen actions.
+- Use a Control Center with Touch Keyboard, Lock Screen, Wi-Fi, Bluetooth, display, and sound actions.
 - Open Files, Web, Notes, and Control Center from the new menu bar and Dock.
 - See the battery percentage and clock in the menu bar.
 - Open the Windows Notification Center from the menu bar clock.
