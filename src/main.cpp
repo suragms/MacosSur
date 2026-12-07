@@ -1119,14 +1119,8 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-void OpenQuickLook() {
-    wchar_t path[MAX_PATH]{};
-    OPENFILENAMEW dialog{};
-    dialog.lStructSize = sizeof(dialog); dialog.hwndOwner = g_launcher;
-    dialog.lpstrFilter = L"All files\0*.*\0Images\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff\0Text files\0*.txt;*.md;*.log;*.csv;*.json;*.xml;*.html;*.css;*.js;*.cpp;*.h;*.ini;*.yml;*.yaml\0";
-    dialog.lpstrFile = path; dialog.nMaxFile = MAX_PATH; dialog.lpstrTitle = L"Quick Look — choose a file";
-    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
-    if (!GetOpenFileNameW(&dialog)) return;
+void OpenQuickLookForPath(const std::wstring& path) {
+    if (path.empty()) return;
     g_previewPath = path; g_previewText.clear();
     if (g_previewImage) { delete g_previewImage; g_previewImage = nullptr; }
     if (IsImageFile(g_previewPath) && g_gdiplusToken) {
@@ -1149,6 +1143,16 @@ void OpenQuickLook() {
         SetWindowTextW(g_previewWindow, g_previewPath.c_str());
         InvalidateRect(g_previewWindow, nullptr, TRUE); ShowWindow(g_previewWindow, SW_SHOWNORMAL); SetForegroundWindow(g_previewWindow);
     }
+}
+
+void OpenQuickLook() {
+    wchar_t path[MAX_PATH]{};
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog); dialog.hwndOwner = g_launcher;
+    dialog.lpstrFilter = L"All files\0*.*\0Images\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff\0Text files\0*.txt;*.md;*.log;*.csv;*.json;*.xml;*.html;*.css;*.js;*.cpp;*.h;*.ini;*.yml;*.yaml\0";
+    dialog.lpstrFile = path; dialog.nMaxFile = MAX_PATH; dialog.lpstrTitle = L"Quick Look — choose a file";
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (GetOpenFileNameW(&dialog)) OpenQuickLookForPath(path);
 }
 
 RECT LauncherAppRect(int index) {
@@ -1468,6 +1472,8 @@ LRESULT CALLBACK FinderProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (wParam == VK_ESCAPE) ShowWindow(window, SW_HIDE);
         else if (wParam == VK_F5) NavigateFinder(g_finderPath, false);
         else if (wParam == VK_BACK) FinderGoUp();
+        else if (wParam == VK_SPACE && g_finderSelected >= 0 && g_finderSelected < static_cast<int>(g_finderEntries.size()) && !g_finderEntries[g_finderSelected].directory)
+            OpenQuickLookForPath(g_finderEntries[g_finderSelected].path);
         return 0;
     case WM_CTLCOLOREDIT:
         SetTextColor(reinterpret_cast<HDC>(wParam), Colors().text); SetBkColor(reinterpret_cast<HDC>(wParam), Colors().card);
