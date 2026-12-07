@@ -5,6 +5,7 @@
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <gdiplus.h>
+#include <tlhelp32.h>
 #include <algorithm>
 #include <cwctype>
 #include <cstring>
@@ -366,6 +367,64 @@ RECT DockButton(int index) {
     return RECT{ left, 8, left + 56, 68 };
 }
 
+std::vector<std::wstring> RunningProcessNames() {
+    std::vector<std::wstring> names;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return names;
+    PROCESSENTRY32W entry{ sizeof(entry) };
+    if (Process32FirstW(snapshot, &entry)) {
+        do { names.emplace_back(entry.szExeFile); } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return names;
+}
+
+bool ProcessNameIsRunning(const std::vector<std::wstring>& processes, const wchar_t* name) {
+    return std::any_of(processes.begin(), processes.end(), [name](const std::wstring& item) { return _wcsicmp(item.c_str(), name) == 0; });
+}
+
+struct DockWindowSearch { const wchar_t* const* processNames; size_t count; HWND result; };
+
+BOOL CALLBACK FindDockWindow(HWND hwnd, LPARAM parameter) {
+    DockWindowSearch* search = reinterpret_cast<DockWindowSearch*>(parameter);
+    if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER)) return TRUE;
+    wchar_t title[512]{}; if (!GetWindowTextW(hwnd, title, 512)) return TRUE;
+    DWORD processId = 0; GetWindowThreadProcessId(hwnd, &processId);
+    if (!processId || processId == GetCurrentProcessId()) return TRUE;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (!process) return TRUE;
+    wchar_t path[MAX_PATH]{}; DWORD length = MAX_PATH;
+    bool match = false;
+    if (QueryFullProcessImageNameW(process, 0, path, &length)) {
+        const wchar_t* base = wcsrchr(path, L'\\'); base = base ? base + 1 : path;
+        for (size_t i = 0; i < search->count; ++i) if (_wcsicmp(base, search->processNames[i]) == 0) { match = true; break; }
+    }
+    CloseHandle(process);
+    if (match) { search->result = hwnd; return FALSE; }
+    return TRUE;
+}
+
+HWND FindDockAppWindow(int index) {
+    static const wchar_t* files[] = { L"explorer.exe" };
+    static const wchar_t* browsers[] = { L"msedge.exe", L"chrome.exe", L"brave.exe" };
+    static const wchar_t* notes[] = { L"notepad.exe" };
+    DockWindowSearch search{};
+    if (index == Finder || index == Downloads || index == Trash) { search.processNames = files; search.count = _countof(files); }
+    else if (index == Browser) { search.processNames = browsers; search.count = _countof(browsers); }
+    else if (index == Notes) { search.processNames = notes; search.count = _countof(notes); }
+    else return nullptr;
+    EnumWindows(FindDockWindow, reinterpret_cast<LPARAM>(&search));
+    return search.result;
+}
+
+bool ActivateOrToggleDockApp(int index) {
+    HWND app = FindDockAppWindow(index);
+    if (!app) return false;
+    if (GetForegroundWindow() == app) ShowWindow(app, SW_MINIMIZE);
+    else { ShowWindow(app, SW_RESTORE); SetForegroundWindow(app); }
+    return true;
+}
+
 void OpenDockAction(int index);
 
 void PaintDock(HDC target) {
@@ -379,15 +438,26 @@ void PaintDock(HDC target) {
     const wchar_t* names[] = { L"Files", L"Web", L"Notes", L"Control", L"Apps", L"Downloads", L"Trash" };
     const wchar_t* marks[] = { L"F", L"W", L"N", L"••", L"▦", L"↓", L"▱" };
     COLORREF accents[] = { RGB(88, 161, 245), RGB(97, 145, 239), RGB(243, 203, 90), Colors().accent, RGB(111, 190, 148), RGB(125, 175, 220), RGB(171, 180, 190) };
+    const std::vector<std::wstring> processes = RunningProcessNames();
     for (int i = 0; i < 7; ++i) {
         RECT r = DockButton(i);
         if (g_dockHover == i) Rounded(buffer, RECT{ r.left - 3, r.top - 2, r.right + 3, r.bottom + 1 }, 12, Colors().hover);
-        RECT icon{ r.left + 10, r.top + 1, r.right - 10, r.top + 34 };
+        const int magnify = g_dockHover == i ? 4 : 0;
+        RECT icon{ r.left + 10 - magnify, r.top + 1 - magnify, r.right - 10 + magnify, r.top + 34 };
         Rounded(buffer, icon, 9, accents[i]);
         RECT mark{ icon.left, icon.top, icon.right, icon.bottom };
         CenterLabel(buffer, marks[i], mark, i == 3 ? 10 : 18, Colors().text, FW_BOLD);
         RECT caption{ r.left - 6, r.top + 36, r.right + 6, r.bottom };
         CenterLabel(buffer, names[i], caption, 10, Colors().secondary);
+        bool running = i == ControlCenter ? IsWindowVisible(g_window) : i == Launchpad ? IsWindowVisible(g_launcher) :
+            i == Browser ? ProcessNameIsRunning(processes, L"msedge.exe") || ProcessNameIsRunning(processes, L"chrome.exe") || ProcessNameIsRunning(processes, L"brave.exe") :
+            i == Notes ? ProcessNameIsRunning(processes, L"notepad.exe") : ProcessNameIsRunning(processes, L"explorer.exe");
+        if (running) {
+            HBRUSH dot = CreateSolidBrush(g_dockHover == i ? Colors().text : Colors().accent);
+            HGDIOBJ old = SelectObject(buffer, dot);
+            Ellipse(buffer, r.left + 25, r.bottom + 1, r.left + 31, r.bottom + 7);
+            SelectObject(buffer, old); DeleteObject(dot);
+        }
     }
     BitBlt(target, 0, 0, DOCK_WIDTH, DOCK_HEIGHT, buffer, 0, 0, SRCCOPY);
     SelectObject(buffer, oldBitmap); DeleteObject(bitmap); DeleteDC(buffer);
@@ -526,6 +596,7 @@ void ShowTrayMenu() {
 }
 
 void OpenDockAction(int index) {
+    if (ActivateOrToggleDockApp(index)) return;
     if (index == Finder) ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
     else if (index == Browser) {
         HINSTANCE result = ShellExecuteW(nullptr, L"open", L"msedge.exe", nullptr, nullptr, SW_SHOWNORMAL);
