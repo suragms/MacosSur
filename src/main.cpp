@@ -770,6 +770,7 @@ void ShowClipboardMenu() {
 void ShowTrayMenu() {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 1, L"Open Control Center");
+    AppendMenuW(menu, MF_STRING, 3, L"Check for updates");
     HMENU themes = CreatePopupMenu();
     const wchar_t* themeNames[] = { L"Light", L"Glass", L"Dark", L"Midnight", L"WacOS style" };
     for (int i = 0; i < 5; ++i) AppendMenuW(themes, MF_STRING | (g_themeIndex == i ? MF_CHECKED : 0), 10 + i, themeNames[i]);
@@ -790,6 +791,7 @@ void ShowTrayMenu() {
     UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, g_window, nullptr);
     DestroyMenu(menu);
     if (command == 1) ShowPanel();
+    else if (command == 3) ShellExecuteW(nullptr, L"open", L"https://github.com/suragms/MacosSur/releases/latest", nullptr, nullptr, SW_SHOWNORMAL);
     else if (command == 4) { g_hotCorners = !g_hotCorners; g_activeCorner = -1; g_cornerTriggered = false; SavePreference(L"Desktop", L"HotCorners", g_hotCorners ? 1 : 0); }
     else if (command == 5) { g_windowTitleTheme = !g_windowTitleTheme; SavePreference(L"Desktop", L"WindowTitleTheme", g_windowTitleTheme ? 1 : 0); RefreshWindowTitleTheme(); }
     else if (command == 6) {
