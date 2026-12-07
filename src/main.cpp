@@ -68,10 +68,12 @@ bool g_glassTheme = true;
 bool g_hotCorners = false;
 bool g_cornerTriggered = false;
 bool g_windowTitleTheme = false;
+bool g_clipboardHistoryEnabled = false;
 int g_activeCorner = -1;
 int g_themeIndex = 1;
 struct WindowTitleState { HWND hwnd; DWORD processId; BOOL dark; COLORREF caption, text; bool hasDark, hasCaption, hasText; };
 std::vector<WindowTitleState> g_originalWindowTitleStates;
+std::vector<std::wstring> g_clipboardHistory;
 struct StageEntry { HWND hwnd; std::wstring title, app; };
 std::vector<StageEntry> g_stageEntries;
 int g_stageHover = -1;
@@ -313,7 +315,8 @@ void PaintBar(HDC target) {
                 SIZE extent{}; GetTextExtentPoint32W(buffer, item, static_cast<int>(wcslen(item)), &extent);
                 const int left = g_appMenuCount == 0 ? 168 : g_appMenuRects[g_appMenuCount - 1].right + 4;
                 RECT itemRect{ left, 3, left + extent.cx + 20, BAR_HEIGHT - 3 };
-                if (itemRect.right >= width - 330) break;
+                const int menuLimit = g_clipboardHistoryEnabled ? min(width - 330, width / 2 - 92) : width - 330;
+                if (itemRect.right >= menuLimit) break;
                 g_appMenuRects[g_appMenuCount] = itemRect;
                 g_appMenuPositions[g_appMenuCount] = i;
                 ++g_appMenuCount;
@@ -325,6 +328,20 @@ void PaintBar(HDC target) {
             }
             SelectObject(buffer, oldFont); DeleteObject(menuFont);
         }
+    }
+    if (g_clipboardHistoryEnabled) {
+        RECT island{ width / 2 - 86, 3, width / 2 + 86, BAR_HEIGHT - 3 };
+        Rounded(buffer, island, 15, Colors().card);
+        std::wstring islandText = L"Clipboard";
+        if (!g_clipboardHistory.empty()) {
+            islandText += L"  ·  ";
+            std::wstring preview = g_clipboardHistory.front();
+            for (wchar_t& ch : preview) if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+            if (preview.size() > 18) preview = preview.substr(0, 18) + L"…";
+            islandText += preview;
+        }
+        RECT islandLabel{ island.left + 8, island.top, island.right - 8, island.bottom };
+        CenterLabel(buffer, islandText.c_str(), islandLabel, 10, Colors().text, FW_MEDIUM);
     }
     BYTE percent = BatteryPercent();
     wchar_t status[24]{};
@@ -561,6 +578,57 @@ void TogglePanel() {
     else ShowPanel();
 }
 
+void CaptureClipboardText() {
+    if (!g_clipboardHistoryEnabled || !OpenClipboard(g_window)) return;
+    HANDLE data = GetClipboardData(CF_UNICODETEXT);
+    if (data) {
+        const wchar_t* text = static_cast<const wchar_t*>(GlobalLock(data));
+        if (text) {
+            const size_t length = wcsnlen_s(text, 4096);
+            if (length) {
+                std::wstring item(text, length);
+                auto existing = std::find(g_clipboardHistory.begin(), g_clipboardHistory.end(), item);
+                if (existing != g_clipboardHistory.end()) g_clipboardHistory.erase(existing);
+                g_clipboardHistory.insert(g_clipboardHistory.begin(), std::move(item));
+                if (g_clipboardHistory.size() > 5) g_clipboardHistory.resize(5);
+            }
+            GlobalUnlock(data);
+        }
+    }
+    CloseClipboard();
+}
+
+void SetClipboardText(const std::wstring& item) {
+    if (!OpenClipboard(g_window)) return;
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, (item.size() + 1) * sizeof(wchar_t));
+    if (memory) {
+        void* data = GlobalLock(memory);
+        if (data) { memcpy(data, item.c_str(), (item.size() + 1) * sizeof(wchar_t)); GlobalUnlock(memory); }
+        EmptyClipboard();
+        if (!SetClipboardData(CF_UNICODETEXT, memory)) GlobalFree(memory);
+    }
+    CloseClipboard();
+}
+
+void ShowClipboardMenu() {
+    if (g_clipboardHistory.empty()) return;
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 90, L"Recent clipboard text · stored in memory");
+    for (size_t i = 0; i < g_clipboardHistory.size(); ++i) {
+        std::wstring caption = g_clipboardHistory[i];
+        for (wchar_t& ch : caption) if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+        if (caption.size() > 64) caption = caption.substr(0, 64) + L"…";
+        size_t pos = 0;
+        while ((pos = caption.find(L'&', pos)) != std::wstring::npos) { caption.insert(pos, 1, L'&'); pos += 2; }
+        AppendMenuW(menu, MF_STRING, static_cast<UINT>(100 + i), caption.c_str());
+    }
+    POINT point{}; GetCursorPos(&point);
+    SetForegroundWindow(g_window);
+    UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, g_window, nullptr);
+    DestroyMenu(menu);
+    if (command >= 100 && command < 100 + g_clipboardHistory.size()) SetClipboardText(g_clipboardHistory[command - 100]);
+}
+
 void ShowTrayMenu() {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 1, L"Open Control Center");
@@ -570,6 +638,7 @@ void ShowTrayMenu() {
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(themes), L"Appearance");
     AppendMenuW(menu, MF_STRING | (g_hotCorners ? MF_CHECKED : 0), 4, L"Enable Hot Corners");
     AppendMenuW(menu, MF_STRING | (g_windowTitleTheme ? MF_CHECKED : 0), 5, L"Theme window title bars");
+    AppendMenuW(menu, MF_STRING | (g_clipboardHistoryEnabled ? MF_CHECKED : 0), 6, L"Clipboard history (text)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 2, L"Exit MacosSur");
     POINT point{}; GetCursorPos(&point);
@@ -579,6 +648,12 @@ void ShowTrayMenu() {
     if (command == 1) ShowPanel();
     else if (command == 4) { g_hotCorners = !g_hotCorners; g_activeCorner = -1; g_cornerTriggered = false; }
     else if (command == 5) { g_windowTitleTheme = !g_windowTitleTheme; RefreshWindowTitleTheme(); }
+    else if (command == 6) {
+        g_clipboardHistoryEnabled = !g_clipboardHistoryEnabled;
+        if (g_clipboardHistoryEnabled) AddClipboardFormatListener(g_window);
+        else { RemoveClipboardFormatListener(g_window); g_clipboardHistory.clear(); }
+        if (g_bar) InvalidateRect(g_bar, nullptr, FALSE);
+    }
     else if (command >= 10 && command <= 13) {
         g_themeIndex = static_cast<int>(command - 10);
         g_glassTheme = g_themeIndex == 1;
@@ -1137,6 +1212,7 @@ LRESULT CALLBACK BarProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
         RECT client{}; GetClientRect(window, &client);
         if (point.x >= client.right - 56) ShowPanel();
         else if (point.x < 160) OpenDockAction(Launchpad);
+        else if (g_clipboardHistoryEnabled && point.x >= client.right / 2 - 86 && point.x <= client.right / 2 + 86) ShowClipboardMenu();
         else if (point.x >= client.right - 322 && point.x < client.right - 282) OpenSpotlight();
         else if (point.x >= client.right - 256 && point.x < client.right - 176)
             ShellExecuteW(nullptr, L"open", L"ms-actioncenter:", nullptr, nullptr, SW_SHOWNORMAL);
@@ -1206,6 +1282,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (wParam == 2) HandleHotCorners();
         else if (wParam == 3 && g_windowTitleTheme) RefreshWindowTitleTheme();
         return 0;
+    case WM_CLIPBOARDUPDATE:
+        CaptureClipboardText();
+        if (g_bar) InvalidateRect(g_bar, nullptr, FALSE);
+        return 0;
     case WM_TRAY:
         if (LOWORD(lParam) == WM_LBUTTONUP || LOWORD(lParam) == WM_LBUTTONDBLCLK) TogglePanel();
         else if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) ShowTrayMenu();
@@ -1246,6 +1326,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         KillTimer(window, 3);
         if (g_foregroundHook) { UnhookWinEvent(g_foregroundHook); g_foregroundHook = nullptr; }
         if (g_windowTitleTheme) { g_windowTitleTheme = false; RefreshWindowTitleTheme(); }
+        if (g_clipboardHistoryEnabled) RemoveClipboardFormatListener(window);
+        g_clipboardHistory.clear();
         if (g_searchWindow) DestroyWindow(g_searchWindow);
         if (g_previewWindow) DestroyWindow(g_previewWindow);
         if (g_stageWindow) DestroyWindow(g_stageWindow);
