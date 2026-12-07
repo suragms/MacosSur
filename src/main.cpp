@@ -23,7 +23,7 @@ constexpr UINT TRAY_ID = 1;
 constexpr int WIDTH = 356;
 constexpr int HEIGHT = 480;
 constexpr int BAR_HEIGHT = 32;
-constexpr int DOCK_WIDTH = 510;
+constexpr int DOCK_WIDTH = 690;
 constexpr int DOCK_HEIGHT = 78;
 constexpr int LAUNCHER_WIDTH = 640;
 constexpr int LAUNCHER_HEIGHT = 500;
@@ -31,6 +31,7 @@ constexpr int SEARCH_WIDTH = 620;
 constexpr int SEARCH_HEIGHT = 128;
 constexpr int PREVIEW_WIDTH = 760;
 constexpr int PREVIEW_HEIGHT = 560;
+constexpr int APP_MENU_MAX = 8;
 struct Palette { COLORREF bg, card, hover, text, secondary, accent; BYTE opacity; };
 constexpr Palette CLASSIC{ RGB(24, 26, 31), RGB(39, 42, 49), RGB(53, 57, 66), RGB(246, 247, 250), RGB(164, 170, 181), RGB(69, 145, 255), 255 };
 constexpr Palette GLASS{ RGB(33, 43, 58), RGB(72, 86, 106), RGB(91, 108, 131), RGB(250, 252, 255), RGB(206, 216, 230), RGB(91, 165, 255), 232 };
@@ -38,9 +39,14 @@ constexpr Palette LIGHT{ RGB(237, 241, 247), RGB(255, 255, 255), RGB(222, 230, 2
 constexpr Palette MIDNIGHT{ RGB(14, 18, 27), RGB(27, 33, 45), RGB(40, 49, 66), RGB(239, 243, 250), RGB(153, 165, 184), RGB(117, 142, 255), 255 };
 
 enum Action { None, TouchKeyboard, LockScreen, Network, Bluetooth, Display, Sound };
-enum DockAction { Finder, Browser, Notes, ControlCenter, Launchpad };
+enum DockAction { Finder, Browser, Notes, ControlCenter, Launchpad, Downloads, Trash };
 HWND g_window;
 HWND g_bar, g_dock, g_launcher, g_searchWindow, g_searchEdit, g_searchHint, g_previewWindow;
+HWND g_activeApp;
+HWINEVENTHOOK g_foregroundHook;
+RECT g_appMenuRects[APP_MENU_MAX]{};
+int g_appMenuPositions[APP_MENU_MAX]{};
+int g_appMenuCount;
 WNDPROC g_searchEditOriginalProc;
 HBRUSH g_searchEditBrush;
 ULONG_PTR g_gdiplusToken;
@@ -270,8 +276,48 @@ void PaintBar(HDC target) {
     HGDIOBJ oldBitmap = SelectObject(buffer, bitmap);
     HBRUSH bg = CreateSolidBrush(Colors().bg);
     FillRect(buffer, &client, bg); DeleteObject(bg);
-    RECT brand{ 18, 0, 160, BAR_HEIGHT };
-    Label(buffer, L"MacosSur", brand, 14, Colors().text, FW_SEMIBOLD);
+    RECT brand{ 18, 0, 158, BAR_HEIGHT };
+    wchar_t appName[128]{};
+    if (g_activeApp && IsWindow(g_activeApp)) {
+        wchar_t title[512]{};
+        GetWindowTextW(g_activeApp, title, 512);
+        std::wstring appLabel(title);
+        const size_t separator = appLabel.find_last_of(L"-—");
+        if (separator != std::wstring::npos && separator + 1 < appLabel.size()) {
+            size_t start = separator + 1; while (start < appLabel.size() && iswspace(appLabel[start])) ++start;
+            if (start < appLabel.size()) appLabel = appLabel.substr(start);
+        }
+        if (appLabel.empty()) appLabel = L"MacosSur";
+        wcsncpy_s(appName, appLabel.c_str(), _TRUNCATE);
+    }
+    else wcscpy_s(appName, L"MacosSur");
+    Label(buffer, appName, brand, 14, Colors().text, FW_SEMIBOLD);
+    g_appMenuCount = 0;
+    if (g_activeApp && IsWindow(g_activeApp)) {
+        HMENU appMenu = GetMenu(g_activeApp);
+        if (appMenu) {
+            HFONT menuFont = CreateFontW(-13, 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Variable");
+            HGDIOBJ oldFont = SelectObject(buffer, menuFont);
+            for (int i = 0, count = GetMenuItemCount(appMenu); i < count && i < APP_MENU_MAX; ++i) {
+                wchar_t item[96]{};
+                if (!GetMenuStringW(appMenu, i, item, 96, MF_BYPOSITION)) continue;
+                SIZE extent{}; GetTextExtentPoint32W(buffer, item, static_cast<int>(wcslen(item)), &extent);
+                const int left = g_appMenuCount == 0 ? 168 : g_appMenuRects[g_appMenuCount - 1].right + 4;
+                RECT itemRect{ left, 3, left + extent.cx + 20, BAR_HEIGHT - 3 };
+                if (itemRect.right >= width - 330) break;
+                g_appMenuRects[g_appMenuCount] = itemRect;
+                g_appMenuPositions[g_appMenuCount] = i;
+                ++g_appMenuCount;
+                if (GetMenuState(appMenu, i, MF_BYPOSITION) & (MF_DISABLED | MF_GRAYED)) SetTextColor(buffer, Colors().secondary);
+                else SetTextColor(buffer, Colors().text);
+                RECT textRect{ itemRect.left + 10, itemRect.top, itemRect.right - 10, itemRect.bottom };
+                SetBkMode(buffer, TRANSPARENT);
+                DrawTextW(buffer, item, -1, &textRect, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+            }
+            SelectObject(buffer, oldFont); DeleteObject(menuFont);
+        }
+    }
     BYTE percent = BatteryPercent();
     wchar_t status[24]{};
     if (percent <= 100) swprintf_s(status, L"%u%%", (unsigned)percent);
@@ -300,6 +346,14 @@ void PaintBar(HDC target) {
     SelectObject(buffer, oldBitmap); DeleteObject(bitmap); DeleteDC(buffer);
 }
 
+void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWORD, DWORD) {
+    if (!hwnd) return;
+    DWORD processId = 0; GetWindowThreadProcessId(hwnd, &processId);
+    if (processId == GetCurrentProcessId()) return;
+    g_activeApp = hwnd;
+    if (g_bar) InvalidateRect(g_bar, nullptr, FALSE);
+}
+
 RECT DockButton(int index) {
     const int left = 30 + index * 92;
     return RECT{ left, 8, left + 56, 68 };
@@ -315,10 +369,10 @@ void PaintDock(HDC target) {
     HBRUSH clear = CreateSolidBrush(RGB(0, 0, 0));
     FillRect(buffer, &client, clear); DeleteObject(clear);
     Rounded(buffer, RECT{ 4, 3, DOCK_WIDTH - 4, DOCK_HEIGHT - 3 }, 24, Colors().bg);
-    const wchar_t* names[] = { L"Files", L"Web", L"Notes", L"Control", L"Apps" };
-    const wchar_t* marks[] = { L"F", L"W", L"N", L"••", L"▦" };
-    COLORREF accents[] = { RGB(88, 161, 245), RGB(97, 145, 239), RGB(243, 203, 90), Colors().accent, RGB(111, 190, 148) };
-    for (int i = 0; i < 5; ++i) {
+    const wchar_t* names[] = { L"Files", L"Web", L"Notes", L"Control", L"Apps", L"Downloads", L"Trash" };
+    const wchar_t* marks[] = { L"F", L"W", L"N", L"••", L"▦", L"↓", L"▱" };
+    COLORREF accents[] = { RGB(88, 161, 245), RGB(97, 145, 239), RGB(243, 203, 90), Colors().accent, RGB(111, 190, 148), RGB(125, 175, 220), RGB(171, 180, 190) };
+    for (int i = 0; i < 7; ++i) {
         RECT r = DockButton(i);
         if (g_dockHover == i) Rounded(buffer, RECT{ r.left - 3, r.top - 2, r.right + 3, r.bottom + 1 }, 12, Colors().hover);
         RECT icon{ r.left + 10, r.top + 1, r.right - 10, r.top + 34 };
@@ -472,6 +526,14 @@ void OpenDockAction(int index) {
     }
     else if (index == Notes) ShellExecuteW(nullptr, L"open", L"notepad.exe", nullptr, nullptr, SW_SHOWNORMAL);
     else if (index == ControlCenter) ShowPanel();
+    else if (index == Downloads) {
+        PWSTR path = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_DEFAULT, nullptr, &path))) {
+            ShellExecuteW(nullptr, L"open", path, nullptr, nullptr, SW_SHOWNORMAL);
+            CoTaskMemFree(path);
+        }
+    }
+    else if (index == Trash) ShellExecuteW(nullptr, L"open", L"explorer.exe", L"shell:RecycleBinFolder", nullptr, SW_SHOWNORMAL);
     else if (index == Launchpad) {
         if (!g_launcher || !IsWindow(g_launcher)) {
             HMONITOR monitor = MonitorFromWindow(g_bar, MONITOR_DEFAULTTOPRIMARY);
@@ -884,10 +946,23 @@ LRESULT CALLBACK BarProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         RECT client{}; GetClientRect(window, &client);
         if (point.x >= client.right - 56) ShowPanel();
-        else if (point.x < 170) OpenDockAction(Launchpad);
+        else if (point.x < 160) OpenDockAction(Launchpad);
         else if (point.x >= client.right - 322 && point.x < client.right - 282) OpenSpotlight();
         else if (point.x >= client.right - 256 && point.x < client.right - 176)
             ShellExecuteW(nullptr, L"open", L"ms-actioncenter:", nullptr, nullptr, SW_SHOWNORMAL);
+        else {
+            for (int i = 0; i < g_appMenuCount; ++i) {
+                if (!PtInRect(&g_appMenuRects[i], point) || !g_activeApp || !IsWindow(g_activeApp)) continue;
+                HMENU menu = GetMenu(g_activeApp);
+                HMENU submenu = menu ? GetSubMenu(menu, g_appMenuPositions[i]) : nullptr;
+                if (submenu) {
+                    POINT drop{ g_appMenuRects[i].left, BAR_HEIGHT }; ClientToScreen(window, &drop);
+                    SetForegroundWindow(g_activeApp);
+                    TrackPopupMenu(submenu, TPM_RIGHTBUTTON, drop.x, drop.y, 0, g_activeApp, nullptr);
+                }
+                break;
+            }
+        }
         return 0;
     }
     case WM_PAINT: { PAINTSTRUCT ps{}; HDC dc = BeginPaint(window, &ps); PaintBar(dc); EndPaint(window, &ps); return 0; }
@@ -905,14 +980,14 @@ LRESULT CALLBACK DockProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         }
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         int hover = -1;
-        for (int i = 0; i < 5; ++i) { RECT button = DockButton(i); if (PtInRect(&button, point)) hover = i; }
+        for (int i = 0; i < 7; ++i) { RECT button = DockButton(i); if (PtInRect(&button, point)) hover = i; }
         if (hover != g_dockHover) { g_dockHover = hover; InvalidateRect(window, nullptr, FALSE); }
         return 0;
     }
     case WM_MOUSELEAVE: g_dockTrackingMouse = false; g_dockHover = -1; InvalidateRect(window, nullptr, FALSE); return 0;
     case WM_LBUTTONUP: {
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        for (int i = 0; i < 5; ++i) { RECT button = DockButton(i); if (PtInRect(&button, point)) { OpenDockAction(i); break; } }
+        for (int i = 0; i < 7; ++i) { RECT button = DockButton(i); if (PtInRect(&button, point)) { OpenDockAction(i); break; } }
         return 0;
     }
     case WM_PAINT: { PAINTSTRUCT ps{}; HDC dc = BeginPaint(window, &ps); PaintDock(dc); EndPaint(window, &ps); return 0; }
@@ -979,6 +1054,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_DESTROY:
         KillTimer(window, 2);
         KillTimer(window, 3);
+        if (g_foregroundHook) { UnhookWinEvent(g_foregroundHook); g_foregroundHook = nullptr; }
         if (g_windowTitleTheme) { g_windowTitleTheme = false; RefreshWindowTitleTheme(); }
         if (g_searchWindow) DestroyWindow(g_searchWindow);
         if (g_previewWindow) DestroyWindow(g_previewWindow);
@@ -1019,6 +1095,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     previewClass.lpfnWndProc = PreviewProc; previewClass.hInstance = instance; previewClass.hCursor = LoadCursorW(nullptr, IDC_ARROW); previewClass.lpszClassName = PREVIEW_CLASS_NAME;
     if (!RegisterClassExW(&previewClass)) return 9;
 
+    HWND initialForeground = GetForegroundWindow();
+    DWORD foregroundPid = 0; if (initialForeground) GetWindowThreadProcessId(initialForeground, &foregroundPid);
+    if (initialForeground && foregroundPid != GetCurrentProcessId()) g_activeApp = initialForeground;
     g_window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, CLASS_NAME, L"MacosSur Control Center",
         WS_POPUP, 0, 0, WIDTH, HEIGHT, nullptr, nullptr, instance, nullptr);
     if (!g_window) return 2;
@@ -1042,6 +1121,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SetWindowRgn(g_dock, CreateRoundRectRgn(0, 0, DOCK_WIDTH + 1, DOCK_HEIGHT + 1, 26, 26), TRUE);
     SetLayeredWindowAttributes(g_dock, 0, Colors().opacity, LWA_ALPHA);
     ShowWindow(g_dock, SW_SHOWNOACTIVATE);
+    g_foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+        ForegroundChanged, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     ShowPanel();
 
     MSG message{};

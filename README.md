@@ -8,9 +8,10 @@ MacosSur is an original Windows desktop shell, built from scratch with native Wi
 - Lock the Windows session with the system LockWorkStation action.
 - Switch among Light, Glass, Dark, and Midnight appearances.
 - Use a Control Center with Touch Keyboard, Lock Screen, Wi-Fi, Bluetooth, display, and sound actions.
-- Open Files, Web, Notes, and Control Center from the new menu bar and Dock.
+- Open Files, Web, Notes, Control Center, Apps, Downloads, and Recycle Bin from the Dock.
 - See the battery percentage and clock in the menu bar.
 - Open the Windows Notification Center from the menu bar clock.
+- Mirror the active classic Windows app's menu headings in the MacosSur menu bar and forward menu selections to that app.
 - Use Spotlight-style search to launch matching apps or search Windows-indexed files and folders.
 - Optionally enable Hot Corners for Mission Control, Spotlight, Launchpad, and Control Center.
 - Optionally tint native Windows app title bars to match the selected MacosSur appearance.
