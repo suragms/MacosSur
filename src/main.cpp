@@ -77,6 +77,7 @@ int g_themeIndex = 1;
 struct WindowTitleState { HWND hwnd; DWORD processId; BOOL dark; COLORREF caption, text; bool hasDark, hasCaption, hasText; };
 std::vector<WindowTitleState> g_originalWindowTitleStates;
 std::vector<std::wstring> g_clipboardHistory;
+std::wstring g_configPath;
 struct StageEntry { HWND hwnd; std::wstring title, app; };
 std::vector<StageEntry> g_stageEntries;
 int g_stageHover = -1;
@@ -88,6 +89,27 @@ const Palette& Colors() {
     case 3: return MIDNIGHT;
     default: return GLASS;
     }
+}
+
+void LoadPreferences() {
+    wchar_t localAppData[MAX_PATH]{};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, localAppData))) return;
+    std::wstring folder = std::wstring(localAppData) + L"\\MacosSur";
+    CreateDirectoryW(folder.c_str(), nullptr);
+    g_configPath = folder + L"\\settings.ini";
+    g_themeIndex = static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"Theme", 1, g_configPath.c_str()));
+    if (g_themeIndex < 0 || g_themeIndex > 3) g_themeIndex = 1;
+    g_glassTheme = g_themeIndex == 1;
+    g_dockPosition = static_cast<int>(GetPrivateProfileIntW(L"Dock", L"Position", 0, g_configPath.c_str()));
+    if (g_dockPosition < 0 || g_dockPosition > 2) g_dockPosition = 0;
+    g_hotCorners = GetPrivateProfileIntW(L"Desktop", L"HotCorners", 0, g_configPath.c_str()) != 0;
+    g_windowTitleTheme = GetPrivateProfileIntW(L"Desktop", L"WindowTitleTheme", 0, g_configPath.c_str()) != 0;
+}
+
+void SavePreference(const wchar_t* section, const wchar_t* key, int value) {
+    if (g_configPath.empty()) return;
+    wchar_t text[16]{}; swprintf_s(text, L"%d", value);
+    WritePrivateProfileStringW(section, key, text, g_configPath.c_str());
 }
 
 RECT ButtonRect(Action action) {
@@ -680,8 +702,8 @@ void ShowTrayMenu() {
     UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, g_window, nullptr);
     DestroyMenu(menu);
     if (command == 1) ShowPanel();
-    else if (command == 4) { g_hotCorners = !g_hotCorners; g_activeCorner = -1; g_cornerTriggered = false; }
-    else if (command == 5) { g_windowTitleTheme = !g_windowTitleTheme; RefreshWindowTitleTheme(); }
+    else if (command == 4) { g_hotCorners = !g_hotCorners; g_activeCorner = -1; g_cornerTriggered = false; SavePreference(L"Desktop", L"HotCorners", g_hotCorners ? 1 : 0); }
+    else if (command == 5) { g_windowTitleTheme = !g_windowTitleTheme; SavePreference(L"Desktop", L"WindowTitleTheme", g_windowTitleTheme ? 1 : 0); RefreshWindowTitleTheme(); }
     else if (command == 6) {
         g_clipboardHistoryEnabled = !g_clipboardHistoryEnabled;
         if (g_clipboardHistoryEnabled) AddClipboardFormatListener(g_window);
@@ -691,6 +713,7 @@ void ShowTrayMenu() {
     else if (command >= 10 && command <= 13) {
         g_themeIndex = static_cast<int>(command - 10);
         g_glassTheme = g_themeIndex == 1;
+        SavePreference(L"Appearance", L"Theme", g_themeIndex);
         for (HWND hwnd : { g_window, g_bar, g_dock, g_launcher, g_searchWindow, g_previewWindow, g_stageWindow }) {
             if (hwnd) { SetLayeredWindowAttributes(hwnd, 0, Colors().opacity, LWA_ALPHA); InvalidateRect(hwnd, nullptr, FALSE); }
         }
@@ -701,7 +724,7 @@ void ShowTrayMenu() {
         }
         if (g_windowTitleTheme) RefreshWindowTitleTheme();
     }
-    else if (command >= 20 && command <= 22) { g_dockPosition = static_cast<int>(command - 20); PlaceDock(); }
+    else if (command >= 20 && command <= 22) { g_dockPosition = static_cast<int>(command - 20); SavePreference(L"Dock", L"Position", g_dockPosition); PlaceDock(); }
     else if (command == 2) DestroyWindow(g_window);
 }
 
@@ -1432,6 +1455,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     Gdiplus::GdiplusStartupInput gdiplusInput;
     Gdiplus::GdiplusStartup(&g_gdiplusToken, &gdiplusInput, nullptr);
+    LoadPreferences();
     WNDCLASSEXW wc{ sizeof(wc) };
     wc.lpfnWndProc = WindowProc;
     wc.hInstance = instance;

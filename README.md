@@ -10,6 +10,7 @@ MacosSur is an original Windows desktop shell, built from scratch with native Wi
 - Use a Control Center with Touch Keyboard, Lock Screen, Wi-Fi, Bluetooth, display, and sound actions.
 - Open Files, Web, Notes, Control Center, Apps, Downloads, and Recycle Bin from the Dock.
 - Move the Dock to the bottom, left, or right edge from the notification-area menu.
+- Save the selected appearance, Dock position, Hot Corners, and title bar theme per Windows user.
 - Right-click Downloads in the Dock to open a stack of the eight most recently changed files.
 - Show running-app indicators in the Dock; click Files, Web, or Notes to focus or minimize an existing window.
 - See the battery percentage and clock in the menu bar.
