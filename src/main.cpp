@@ -24,7 +24,7 @@ constexpr wchar_t FINDER_CLASS_NAME[] = L"MacosSur.Finder";
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT TRAY_ID = 1;
 constexpr int WIDTH = 356;
-constexpr int HEIGHT = 480;
+constexpr int HEIGHT = 540;
 constexpr int BAR_HEIGHT = 32;
 constexpr int DOCK_WIDTH = 690;
 constexpr int DOCK_HEIGHT = 78;
@@ -51,7 +51,7 @@ constexpr Palette LIGHT{ RGB(237, 241, 247), RGB(255, 255, 255), RGB(222, 230, 2
 constexpr Palette MIDNIGHT{ RGB(14, 18, 27), RGB(27, 33, 45), RGB(40, 49, 66), RGB(239, 243, 250), RGB(153, 165, 184), RGB(117, 142, 255), 255 };
 constexpr Palette WACOS{ RGB(229, 234, 242), RGB(246, 248, 252), RGB(214, 223, 236), RGB(30, 36, 46), RGB(93, 103, 119), RGB(0, 122, 255), 224 };
 
-enum Action { None, TouchKeyboard, LockScreen, Network, Bluetooth, Display, Sound };
+enum Action { None, TouchKeyboard, LockScreen, Network, Bluetooth, Display, Sound, LockScreenSettings };
 enum DockAction { Finder, Browser, Notes, ControlCenter, Launchpad, Downloads, Trash };
 HWND g_window;
 HWND g_bar, g_dock, g_launcher, g_searchWindow, g_searchEdit, g_searchHint, g_previewWindow, g_stageWindow, g_finderWindow, g_finderAddress;
@@ -175,6 +175,7 @@ const wchar_t* ActionTitle(Action action) {
     switch (action) {
     case TouchKeyboard: return L"Touch Keyboard";
     case LockScreen: return L"Lock Screen";
+    case LockScreenSettings: return L"Lock Screen appearance";
     case Network: return L"Wi-Fi and network settings";
     case Bluetooth: return L"Bluetooth settings";
     case Display: return L"Display settings";
@@ -187,6 +188,7 @@ const wchar_t* ActionSubtitle(Action action) {
     switch (action) {
     case TouchKeyboard: return L"Open the Windows touch keyboard";
     case LockScreen: return L"Lock this Windows session";
+    case LockScreenSettings: return L"Customize the secure Windows lock screen";
     case Network: return L"Manage Wi-Fi and network connections";
     case Bluetooth: return L"Connect or manage Bluetooth devices";
     case Display: return L"Resolution, brightness, and displays";
@@ -283,6 +285,11 @@ void DrawQuickIcon(HDC dc, Action action, int x, int y) {
         Polygon(dc, speaker, 6);
         Arc(dc, x - 5, y - 11, x + 15, y + 11, x + 3, y - 11, x + 3, y + 11);
     }
+    else if (action == LockScreenSettings) {
+        RoundRect(dc, x - 13, y - 12, x + 13, y + 12, 4, 4);
+        Ellipse(dc, x + 3, y - 8, x + 8, y - 3);
+        MoveToEx(dc, x - 10, y + 8, nullptr); LineTo(dc, x - 4, y + 1); LineTo(dc, x + 1, y + 6); LineTo(dc, x + 5, y + 2); LineTo(dc, x + 10, y + 8);
+    }
     SelectObject(dc, oldBrush); SelectObject(dc, oldPen); DeleteObject(pen);
 }
 
@@ -300,7 +307,7 @@ void Paint(HDC target) {
     RECT caption{ 23, 48, WIDTH - 22, 72 };
     Label(buffer, L"Quick actions and system settings", caption, 13, Colors().secondary);
 
-    for (Action action : { TouchKeyboard, LockScreen, Network, Bluetooth, Display, Sound }) {
+    for (Action action : { TouchKeyboard, LockScreen, Network, Bluetooth, Display, Sound, LockScreenSettings }) {
         RECT r = ButtonRect(action);
         Rounded(buffer, r, 16, g_hover == action ? Colors().hover : Colors().card);
         int cx = r.left + 31, cy = (r.top + r.bottom) / 2;
@@ -583,7 +590,7 @@ void PaintDock(HDC target) {
 }
 
 Action HitTest(POINT point) {
-    for (Action action : { TouchKeyboard, LockScreen, Network, Bluetooth, Display, Sound }) {
+    for (Action action : { TouchKeyboard, LockScreen, Network, Bluetooth, Display, Sound, LockScreenSettings }) {
         RECT r = ButtonRect(action);
         if (PtInRect(&r, point)) return action;
     }
@@ -1796,6 +1803,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         Action action = HitTest(point);
         if (action == TouchKeyboard) { HidePanel(); OpenTouchKeyboard(); }
         else if (action == LockScreen) { HidePanel(); LockWorkStation(); }
+        else if (action == LockScreenSettings) { HidePanel(); ShellExecuteW(nullptr, L"open", L"ms-settings:lockscreen", nullptr, nullptr, SW_SHOWNORMAL); }
         else if (action >= Network && action <= Sound) { HidePanel(); OpenSystemAction(action); }
         return 0;
     }
