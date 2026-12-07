@@ -1768,6 +1768,45 @@ void FinderOpenEntry(int index) {
     else ShellExecuteW(nullptr, L"open", entry.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+void FinderMoveEntryToTrash(HWND window, int index) {
+    if (index < 0 || index >= static_cast<int>(g_finderEntries.size())) return;
+    const std::wstring path = g_finderEntries[index].path;
+    std::vector<wchar_t> from(path.begin(), path.end()); from.push_back(L'\0'); from.push_back(L'\0');
+    SHFILEOPSTRUCTW operation{};
+    operation.hwnd = window; operation.wFunc = FO_DELETE; operation.pFrom = from.data();
+    operation.fFlags = FOF_ALLOWUNDO | FOF_WANTNUKEWARNING;
+    if (SHFileOperationW(&operation) == 0 && !operation.fAnyOperationsAborted) NavigateFinder(g_finderPath, false);
+}
+
+int FinderEntryAtPoint(POINT point) {
+    const int visibleRows = (FINDER_HEIGHT - 160) / 34;
+    if (point.x < 210 || point.x >= FINDER_WIDTH - 18 || point.y < 104 || point.y >= 104 + visibleRows * 34) return -1;
+    const int index = (point.y - 104) / 34 + g_finderScroll;
+    return index >= 0 && index < static_cast<int>(g_finderEntries.size()) ? index : -1;
+}
+
+void ShowFinderContextMenu(HWND window, int index, POINT clientPoint) {
+    if (index < 0 || index >= static_cast<int>(g_finderEntries.size())) return;
+    g_finderSelected = index; InvalidateRect(window, nullptr, FALSE);
+    const FinderEntry entry = g_finderEntries[index];
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, 1, entry.directory ? L"Open folder" : L"Open");
+    if (!entry.directory) AppendMenuW(menu, MF_STRING, 2, L"Quick Look");
+    AppendMenuW(menu, MF_STRING, 3, L"Copy Path");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 4, L"Move to Recycle Bin");
+    AppendMenuW(menu, MF_STRING, 5, L"Properties");
+    ClientToScreen(window, &clientPoint);
+    SetForegroundWindow(window);
+    const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, clientPoint.x, clientPoint.y, 0, window, nullptr);
+    DestroyMenu(menu);
+    if (command == 1) FinderOpenEntry(index);
+    else if (command == 2 && !entry.directory) OpenQuickLookForPath(entry.path);
+    else if (command == 3) SetClipboardText(entry.path);
+    else if (command == 4) FinderMoveEntryToTrash(window, index);
+    else if (command == 5) ShellExecuteW(nullptr, L"properties", entry.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 LRESULT CALLBACK FinderEditProc(HWND edit, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_KEYDOWN && (wParam == VK_RETURN || wParam == VK_ESCAPE)) {
         SendMessageW(GetParent(edit), WM_APP + 3, wParam, 0); return 0;
@@ -1790,10 +1829,8 @@ LRESULT CALLBACK FinderProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_MOUSEMOVE: {
         POINT p{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) }; int hover = -1;
         for (int i = 0; i < 6; ++i) { RECT item{ 20, 108 + i * 40, 182, 142 + i * 40 }; if (PtInRect(&item, p)) hover = -i - 2; }
-        if (p.x >= 210 && p.y >= 104) {
-            int row = (p.y - 104) / 34 + g_finderScroll;
-            if (row >= 0 && row < static_cast<int>(g_finderEntries.size())) hover = row;
-        }
+        const int row = FinderEntryAtPoint(p);
+        if (row >= 0) hover = row;
         if (hover != g_finderHover) { g_finderHover = hover; InvalidateRect(window, nullptr, FALSE); }
         return 0;
     }
@@ -1817,15 +1854,20 @@ LRESULT CALLBACK FinderProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 NavigateFinder(FinderKnownPath(*ids[i])); return 0;
             }
         }
-        if (p.x >= 210 && p.y >= 104) {
-            int index = (p.y - 104) / 34 + g_finderScroll;
-            if (index >= 0 && index < static_cast<int>(g_finderEntries.size())) { g_finderSelected = index; InvalidateRect(window, nullptr, FALSE); }
-        }
+        const int index = FinderEntryAtPoint(p);
+        if (index >= 0) { g_finderSelected = index; InvalidateRect(window, nullptr, FALSE); }
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        const int index = FinderEntryAtPoint(point);
+        if (index >= 0) ShowFinderContextMenu(window, index, point);
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
         POINT p{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        if (p.x >= 210 && p.y >= 104) FinderOpenEntry((p.y - 104) / 34 + g_finderScroll);
+        const int index = FinderEntryAtPoint(p);
+        if (index >= 0) FinderOpenEntry(index);
         return 0;
     }
     case WM_COMMAND:
