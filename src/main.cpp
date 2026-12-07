@@ -32,6 +32,8 @@ constexpr int DOCK_VERTICAL_WIDTH = 86;
 constexpr int DOCK_VERTICAL_HEIGHT = 480;
 constexpr int LAUNCHER_WIDTH = 640;
 constexpr int LAUNCHER_HEIGHT = 580;
+constexpr int LAUNCHER_COLUMNS = 3;
+constexpr int LAUNCHER_VISIBLE_ROWS = 6;
 constexpr int SEARCH_WIDTH = 620;
 constexpr int SEARCH_HEIGHT = 128;
 constexpr int PREVIEW_WIDTH = 760;
@@ -71,6 +73,7 @@ Action g_hover = None;
 int g_dockHover = -1;
 int g_dockPosition = 0;
 int g_launcherHover = -1;
+int g_launcherScroll = 0;
 bool g_trackingMouse;
 bool g_dockTrackingMouse;
 bool g_glassTheme = true;
@@ -777,7 +780,7 @@ void OpenDockAction(int index) {
                 GetModuleHandleW(nullptr), nullptr);
             if (g_launcher) SetWindowRgn(g_launcher, CreateRoundRectRgn(0, 0, LAUNCHER_WIDTH + 1, LAUNCHER_HEIGHT + 1, 24, 24), TRUE);
         }
-        if (g_launcher) { SetLayeredWindowAttributes(g_launcher, 0, Colors().opacity, LWA_ALPHA); ShowWindow(g_launcher, SW_SHOWNORMAL); SetForegroundWindow(g_launcher); }
+        if (g_launcher) { g_launcherScroll = 0; g_launcherHover = -1; SetLayeredWindowAttributes(g_launcher, 0, Colors().opacity, LWA_ALPHA); ShowWindow(g_launcher, SW_SHOWNORMAL); SetForegroundWindow(g_launcher); }
     }
 }
 
@@ -817,15 +820,28 @@ void ShowDownloadsStack() {
     if (command >= 1000 && command < 1000 + count) ShellExecuteW(nullptr, L"open", entries[command - 1000].path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
-struct LauncherApp { const wchar_t* name; const wchar_t* command; };
+struct LauncherApp { const wchar_t* name; const wchar_t* command; const wchar_t* fallback = nullptr; };
 constexpr LauncherApp LAUNCHER_APPS[] = {
     { L"File Explorer", L"explorer.exe" }, { L"Microsoft Edge", L"msedge.exe" }, { L"Notepad", L"notepad.exe" },
     { L"Calculator", L"calc.exe" }, { L"Settings", L"ms-settings:" }, { L"Paint", L"mspaint.exe" },
     { L"Task View", nullptr }, { L"Touch Keyboard", L"TabTip.exe" }, { L"Control Center", nullptr },
     { L"Search", nullptr }, { L"Widgets", L"ms-widgets:" }, { L"Voice Typing", nullptr }, { L"Quick Look", nullptr },
     { L"Stage Manager", nullptr }, { L"AI Assistant", L"https://copilot.microsoft.com" },
-    { L"Calendar", L"outlookcal:" }, { L"Clock", L"ms-clock:" }, { L"Weather", L"msnweather:" }
+    { L"Calendar", L"outlookcal:", L"https://outlook.live.com/calendar/0/view/month" },
+    { L"Clock", L"ms-clock:", L"timedate.cpl" }, { L"Weather", L"msnweather:", L"https://www.msn.com/weather/forecast" },
+    { L"Activity Monitor", L"taskmgr.exe" }, { L"Contacts", L"ms-people:", L"https://outlook.live.com/people/" },
+    { L"Force Quit", L"taskmgr.exe" }, { L"Music", L"mswindowsmusic:", L"https://music.youtube.com/" },
+    { L"Photos", L"ms-photos:", L"https://photos.onedrive.com/" },
+    { L"Reminders", L"ms-to-do:", L"https://to-do.live.com/tasks" },
+    { L"Screenshot", L"ms-screenclip:", L"SnippingTool.exe" },
+    { L"Terminal", L"wt.exe", L"powershell.exe" },
+    { L"Time Machine", L"ms-settings:backup", L"control.exe" }
 };
+constexpr int LAUNCHER_APP_COUNT = static_cast<int>(_countof(LAUNCHER_APPS));
+int LauncherMaxScroll() {
+    const int rows = (LAUNCHER_APP_COUNT + LAUNCHER_COLUMNS - 1) / LAUNCHER_COLUMNS;
+    return max(0, rows - LAUNCHER_VISIBLE_ROWS);
+}
 
 void OpenSpotlight();
 void OpenQuickLook();
@@ -868,11 +884,10 @@ void LaunchApp(int index) {
     else if (index == 11) SendWindowsShortcut('H');
     else if (index == 12) OpenQuickLook();
     else if (index == 13) OpenStageManager();
-    else if (index >= 0 && index < 18 && LAUNCHER_APPS[index].command) {
+    else if (index >= 0 && index < LAUNCHER_APP_COUNT && LAUNCHER_APPS[index].command) {
         HINSTANCE result = ShellExecuteW(nullptr, L"open", LAUNCHER_APPS[index].command, nullptr, nullptr, SW_SHOWNORMAL);
-        if ((INT_PTR)result <= 32 && index == 15) ShellExecuteW(nullptr, L"open", L"https://outlook.live.com/calendar/0/view/month", nullptr, nullptr, SW_SHOWNORMAL);
-        else if ((INT_PTR)result <= 32 && index == 16) ShellExecuteW(nullptr, L"open", L"timedate.cpl", nullptr, nullptr, SW_SHOWNORMAL);
-        else if ((INT_PTR)result <= 32 && index == 17) ShellExecuteW(nullptr, L"open", L"https://www.msn.com/weather/forecast", nullptr, nullptr, SW_SHOWNORMAL);
+        if ((INT_PTR)result <= 32 && LAUNCHER_APPS[index].fallback)
+            ShellExecuteW(nullptr, L"open", LAUNCHER_APPS[index].fallback, nullptr, nullptr, SW_SHOWNORMAL);
     }
 }
 
@@ -885,7 +900,7 @@ int MatchingApp(const std::wstring& query) {
     if (query.empty()) return -1;
     const std::wstring needle = Lower(query);
     int partial = -1;
-    for (int i = 0; i < 18; ++i) {
+    for (int i = 0; i < LAUNCHER_APP_COUNT; ++i) {
         if (i == 9) continue;
         const std::wstring name = Lower(LAUNCHER_APPS[i].name);
         if (name == needle) return i;
@@ -1158,7 +1173,7 @@ void OpenQuickLook() {
 }
 
 RECT LauncherAppRect(int index) {
-    const int col = index % 3, row = index / 3;
+    const int col = index % LAUNCHER_COLUMNS, row = index / LAUNCHER_COLUMNS - g_launcherScroll;
     const int x = 28 + col * 194, y = 104 + row * 75;
     return RECT{ x, y, x + 172, y + 62 };
 }
@@ -1522,8 +1537,10 @@ void PaintLauncher(HDC target) {
     RECT heading{ 30, 22, LAUNCHER_WIDTH - 30, 58 };
     Label(buffer, L"Applications", heading, 24, Colors().text, FW_SEMIBOLD);
     RECT help{ 32, 61, LAUNCHER_WIDTH - 30, 88 };
-    Label(buffer, L"Launch Windows apps from MacosSur", help, 13, Colors().secondary);
-    for (int i = 0; i < 18; ++i) {
+    Label(buffer, L"Windows app equivalents · scroll for more", help, 13, Colors().secondary);
+    for (int i = 0; i < LAUNCHER_APP_COUNT; ++i) {
+        const int row = i / LAUNCHER_COLUMNS;
+        if (row < g_launcherScroll || row >= g_launcherScroll + LAUNCHER_VISIBLE_ROWS) continue;
         RECT r = LauncherAppRect(i); Rounded(buffer, r, 14, g_launcherHover == i ? Colors().hover : Colors().card);
         RECT icon{ r.left + 10, r.top + 11, r.left + 50, r.top + 51 };
         COLORREF color = i == 8 ? Colors().accent : RGB(88 + (i * 13) % 100, 130 + (i * 11) % 80, 205);
@@ -1543,20 +1560,30 @@ LRESULT CALLBACK LauncherProc(HWND window, UINT message, WPARAM wParam, LPARAM l
     switch (message) {
     case WM_MOUSEMOVE: {
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) }; int hover = -1;
-        for (int i = 0; i < 18; ++i) { RECT r = LauncherAppRect(i); if (PtInRect(&r, point)) hover = i; }
+        for (int i = 0; i < LAUNCHER_APP_COUNT; ++i) { RECT r = LauncherAppRect(i); if (PtInRect(&r, point)) hover = i; }
         if (hover != g_launcherHover) { g_launcherHover = hover; InvalidateRect(window, nullptr, FALSE); }
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        const int next = max(0, min(LauncherMaxScroll(), g_launcherScroll + (delta < 0 ? 1 : -1)));
+        if (next != g_launcherScroll) { g_launcherScroll = next; g_launcherHover = -1; InvalidateRect(window, nullptr, FALSE); }
         return 0;
     }
     case WM_LBUTTONUP: {
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        for (int i = 0; i < 18; ++i) { RECT r = LauncherAppRect(i); if (!PtInRect(&r, point)) continue;
+        for (int i = 0; i < LAUNCHER_APP_COUNT; ++i) { RECT r = LauncherAppRect(i); if (!PtInRect(&r, point)) continue;
             LaunchApp(i);
             if (i != 9) ShowWindow(window, SW_HIDE);
             break;
         }
         return 0;
     }
-    case WM_KEYDOWN: if (wParam == VK_ESCAPE) ShowWindow(window, SW_HIDE); return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) ShowWindow(window, SW_HIDE);
+        else if (wParam == VK_NEXT || wParam == VK_DOWN) g_launcherScroll = min(LauncherMaxScroll(), g_launcherScroll + 1);
+        else if (wParam == VK_PRIOR || wParam == VK_UP) g_launcherScroll = max(0, g_launcherScroll - 1);
+        g_launcherHover = -1; InvalidateRect(window, nullptr, FALSE); return 0;
     case WM_PAINT: { PAINTSTRUCT ps{}; HDC dc = BeginPaint(window, &ps); PaintLauncher(dc); EndPaint(window, &ps); return 0; }
     case WM_ACTIVATE: if (LOWORD(wParam) == WA_INACTIVE) ShowWindow(window, SW_HIDE); return 0;
     case WM_CLOSE: ShowWindow(window, SW_HIDE); return 0;
