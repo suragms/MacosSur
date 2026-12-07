@@ -82,6 +82,7 @@ bool g_cornerTriggered = false;
 bool g_windowTitleTheme = false;
 bool g_clipboardHistoryEnabled = false;
 bool g_startOnLogin = false;
+bool g_dockAutoHide = false;
 int g_activeCorner = -1;
 int g_themeIndex = 1;
 struct WindowTitleState { HWND hwnd; DWORD processId; BOOL dark; COLORREF caption, text; bool hasDark, hasCaption, hasText; };
@@ -154,6 +155,7 @@ void LoadPreferences() {
     g_glassTheme = g_themeIndex == 1 || g_themeIndex == 4;
     g_dockPosition = static_cast<int>(GetPrivateProfileIntW(L"Dock", L"Position", 0, g_configPath.c_str()));
     if (g_dockPosition < 0 || g_dockPosition > 2) g_dockPosition = 0;
+    g_dockAutoHide = GetPrivateProfileIntW(L"Dock", L"AutoHide", 0, g_configPath.c_str()) != 0;
     g_hotCorners = GetPrivateProfileIntW(L"Desktop", L"HotCorners", 0, g_configPath.c_str()) != 0;
     g_windowTitleTheme = GetPrivateProfileIntW(L"Desktop", L"WindowTitleTheme", 0, g_configPath.c_str()) != 0;
     g_startOnLogin = IsAutoStartEnabled();
@@ -492,6 +494,28 @@ void PlaceDock() {
     InvalidateRect(g_dock, nullptr, FALSE);
 }
 
+void UpdateDockAutoHide() {
+    if (!g_dock || !IsWindow(g_dock)) return;
+    if (!g_dockAutoHide) {
+        if (!IsWindowVisible(g_dock)) ShowWindow(g_dock, SW_SHOWNOACTIVATE);
+        return;
+    }
+    POINT cursor{}; GetCursorPos(&cursor);
+    HMONITOR monitor = MonitorFromWindow(g_dock, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO info{ sizeof(info) };
+    if (!GetMonitorInfoW(monitor, &info)) return;
+    if (IsWindowVisible(g_dock)) {
+        RECT dock{}; GetWindowRect(g_dock, &dock); InflateRect(&dock, 8, 8);
+        if (!PtInRect(&dock, cursor)) ShowWindow(g_dock, SW_HIDE);
+        return;
+    }
+    bool atEdge = false;
+    if (g_dockPosition == 0) atEdge = cursor.x >= info.rcWork.left && cursor.x < info.rcWork.right && cursor.y >= info.rcWork.bottom - 4;
+    else if (g_dockPosition == 1) atEdge = cursor.y >= info.rcWork.top && cursor.y < info.rcWork.bottom && cursor.x <= info.rcWork.left + 4;
+    else atEdge = cursor.y >= info.rcWork.top && cursor.y < info.rcWork.bottom && cursor.x >= info.rcWork.right - 4;
+    if (atEdge) ShowWindow(g_dock, SW_SHOWNOACTIVATE);
+}
+
 std::vector<std::wstring> RunningProcessNames() {
     std::vector<std::wstring> names;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -753,6 +777,7 @@ void ShowTrayMenu() {
     const wchar_t* dockNames[] = { L"Bottom", L"Left", L"Right" };
     for (int i = 0; i < 3; ++i) AppendMenuW(dockMenu, MF_STRING | (g_dockPosition == i ? MF_CHECKED : 0), 20 + i, dockNames[i]);
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(dockMenu), L"Dock position");
+    AppendMenuW(menu, MF_STRING | (g_dockAutoHide ? MF_CHECKED : 0), 8, L"Automatically hide Dock");
     AppendMenuW(menu, MF_STRING | (g_hotCorners ? MF_CHECKED : 0), 4, L"Enable Hot Corners");
     AppendMenuW(menu, MF_STRING | (g_windowTitleTheme ? MF_CHECKED : 0), 5, L"Theme window title bars");
     AppendMenuW(menu, MF_STRING | (g_clipboardHistoryEnabled ? MF_CHECKED : 0), 6, L"Clipboard history (text)");
@@ -776,6 +801,11 @@ void ShowTrayMenu() {
         const bool enabled = !g_startOnLogin;
         if (SetAutoStartEnabled(enabled)) g_startOnLogin = enabled;
         else MessageBoxW(g_window, L"Windows could not update MacosSur's per-user sign-in setting.", L"MacosSur", MB_OK | MB_ICONERROR);
+    }
+    else if (command == 8) {
+        g_dockAutoHide = !g_dockAutoHide;
+        SavePreference(L"Dock", L"AutoHide", g_dockAutoHide ? 1 : 0);
+        UpdateDockAutoHide();
     }
     else if (command >= 10 && command <= 14) {
         g_themeIndex = static_cast<int>(command - 10);
@@ -1729,6 +1759,8 @@ LRESULT CALLBACK BarProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
 
 LRESULT CALLBACK DockProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
+    case WM_CREATE: SetTimer(window, 1, 120, nullptr); return 0;
+    case WM_TIMER: UpdateDockAutoHide(); return 0;
     case WM_MOUSEMOVE: {
         if (!g_dockTrackingMouse) {
             TRACKMOUSEEVENT event{ sizeof(event), TME_LEAVE, window, 0 };
@@ -1753,6 +1785,7 @@ LRESULT CALLBACK DockProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
     }
     case WM_PAINT: { PAINTSTRUCT ps{}; HDC dc = BeginPaint(window, &ps); PaintDock(dc); EndPaint(window, &ps); return 0; }
+    case WM_DESTROY: KillTimer(window, 1); return 0;
     }
     return DefWindowProcW(window, message, wParam, lParam);
 }
