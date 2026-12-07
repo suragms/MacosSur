@@ -28,7 +28,7 @@ constexpr int BAR_HEIGHT = 32;
 constexpr int DOCK_WIDTH = 690;
 constexpr int DOCK_HEIGHT = 78;
 constexpr int LAUNCHER_WIDTH = 640;
-constexpr int LAUNCHER_HEIGHT = 500;
+constexpr int LAUNCHER_HEIGHT = 580;
 constexpr int SEARCH_WIDTH = 620;
 constexpr int SEARCH_HEIGHT = 128;
 constexpr int PREVIEW_WIDTH = 760;
@@ -708,7 +708,8 @@ constexpr LauncherApp LAUNCHER_APPS[] = {
     { L"Calculator", L"calc.exe" }, { L"Settings", L"ms-settings:" }, { L"Paint", L"mspaint.exe" },
     { L"Task View", nullptr }, { L"Touch Keyboard", L"TabTip.exe" }, { L"Control Center", nullptr },
     { L"Search", nullptr }, { L"Widgets", L"ms-widgets:" }, { L"Voice Typing", nullptr }, { L"Quick Look", nullptr },
-    { L"Stage Manager", nullptr }, { L"AI Assistant", L"https://copilot.microsoft.com" }
+    { L"Stage Manager", nullptr }, { L"AI Assistant", L"https://copilot.microsoft.com" },
+    { L"Calendar", L"outlookcal:" }, { L"Clock", L"ms-clock:" }, { L"Weather", L"msnweather:" }
 };
 
 void OpenSpotlight();
@@ -752,8 +753,12 @@ void LaunchApp(int index) {
     else if (index == 11) SendWindowsShortcut('H');
     else if (index == 12) OpenQuickLook();
     else if (index == 13) OpenStageManager();
-    else if (index >= 0 && index < 15 && LAUNCHER_APPS[index].command)
-        ShellExecuteW(nullptr, L"open", LAUNCHER_APPS[index].command, nullptr, nullptr, SW_SHOWNORMAL);
+    else if (index >= 0 && index < 18 && LAUNCHER_APPS[index].command) {
+        HINSTANCE result = ShellExecuteW(nullptr, L"open", LAUNCHER_APPS[index].command, nullptr, nullptr, SW_SHOWNORMAL);
+        if ((INT_PTR)result <= 32 && index == 15) ShellExecuteW(nullptr, L"open", L"https://outlook.live.com/calendar/0/view/month", nullptr, nullptr, SW_SHOWNORMAL);
+        else if ((INT_PTR)result <= 32 && index == 16) ShellExecuteW(nullptr, L"open", L"timedate.cpl", nullptr, nullptr, SW_SHOWNORMAL);
+        else if ((INT_PTR)result <= 32 && index == 17) ShellExecuteW(nullptr, L"open", L"https://www.msn.com/weather/forecast", nullptr, nullptr, SW_SHOWNORMAL);
+    }
 }
 
 std::wstring Lower(std::wstring value) {
@@ -765,7 +770,7 @@ int MatchingApp(const std::wstring& query) {
     if (query.empty()) return -1;
     const std::wstring needle = Lower(query);
     int partial = -1;
-    for (int i = 0; i < 15; ++i) {
+    for (int i = 0; i < 18; ++i) {
         if (i == 9) continue;
         const std::wstring name = Lower(LAUNCHER_APPS[i].name);
         if (name == needle) return i;
@@ -1158,7 +1163,7 @@ void PaintLauncher(HDC target) {
     Label(buffer, L"Applications", heading, 24, Colors().text, FW_SEMIBOLD);
     RECT help{ 32, 61, LAUNCHER_WIDTH - 30, 88 };
     Label(buffer, L"Launch Windows apps from MacosSur", help, 13, Colors().secondary);
-    for (int i = 0; i < 15; ++i) {
+    for (int i = 0; i < 18; ++i) {
         RECT r = LauncherAppRect(i); Rounded(buffer, r, 14, g_launcherHover == i ? Colors().hover : Colors().card);
         RECT icon{ r.left + 10, r.top + 11, r.left + 50, r.top + 51 };
         COLORREF color = i == 8 ? Colors().accent : RGB(88 + (i * 13) % 100, 130 + (i * 11) % 80, 205);
@@ -1178,13 +1183,13 @@ LRESULT CALLBACK LauncherProc(HWND window, UINT message, WPARAM wParam, LPARAM l
     switch (message) {
     case WM_MOUSEMOVE: {
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) }; int hover = -1;
-        for (int i = 0; i < 15; ++i) { RECT r = LauncherAppRect(i); if (PtInRect(&r, point)) hover = i; }
+        for (int i = 0; i < 18; ++i) { RECT r = LauncherAppRect(i); if (PtInRect(&r, point)) hover = i; }
         if (hover != g_launcherHover) { g_launcherHover = hover; InvalidateRect(window, nullptr, FALSE); }
         return 0;
     }
     case WM_LBUTTONUP: {
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        for (int i = 0; i < 15; ++i) { RECT r = LauncherAppRect(i); if (!PtInRect(&r, point)) continue;
+        for (int i = 0; i < 18; ++i) { RECT r = LauncherAppRect(i); if (!PtInRect(&r, point)) continue;
             LaunchApp(i);
             if (i != 9) ShowWindow(window, SW_HIDE);
             break;
