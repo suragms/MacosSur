@@ -18,6 +18,7 @@ constexpr wchar_t DOCK_CLASS_NAME[] = L"MacosSur.Dock";
 constexpr wchar_t LAUNCHER_CLASS_NAME[] = L"MacosSur.Launcher";
 constexpr wchar_t SEARCH_CLASS_NAME[] = L"MacosSur.Spotlight";
 constexpr wchar_t PREVIEW_CLASS_NAME[] = L"MacosSur.QuickLook";
+constexpr wchar_t STAGE_CLASS_NAME[] = L"MacosSur.StageManager";
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT TRAY_ID = 1;
 constexpr int WIDTH = 356;
@@ -31,7 +32,10 @@ constexpr int SEARCH_WIDTH = 620;
 constexpr int SEARCH_HEIGHT = 128;
 constexpr int PREVIEW_WIDTH = 760;
 constexpr int PREVIEW_HEIGHT = 560;
+constexpr int STAGE_WIDTH = 360;
+constexpr int STAGE_HEIGHT = 600;
 constexpr int APP_MENU_MAX = 8;
+constexpr int MAX_STAGE_ITEMS = 9;
 struct Palette { COLORREF bg, card, hover, text, secondary, accent; BYTE opacity; };
 constexpr Palette CLASSIC{ RGB(24, 26, 31), RGB(39, 42, 49), RGB(53, 57, 66), RGB(246, 247, 250), RGB(164, 170, 181), RGB(69, 145, 255), 255 };
 constexpr Palette GLASS{ RGB(33, 43, 58), RGB(72, 86, 106), RGB(91, 108, 131), RGB(250, 252, 255), RGB(206, 216, 230), RGB(91, 165, 255), 232 };
@@ -41,7 +45,7 @@ constexpr Palette MIDNIGHT{ RGB(14, 18, 27), RGB(27, 33, 45), RGB(40, 49, 66), R
 enum Action { None, TouchKeyboard, LockScreen, Network, Bluetooth, Display, Sound };
 enum DockAction { Finder, Browser, Notes, ControlCenter, Launchpad, Downloads, Trash };
 HWND g_window;
-HWND g_bar, g_dock, g_launcher, g_searchWindow, g_searchEdit, g_searchHint, g_previewWindow;
+HWND g_bar, g_dock, g_launcher, g_searchWindow, g_searchEdit, g_searchHint, g_previewWindow, g_stageWindow;
 HWND g_activeApp;
 HWINEVENTHOOK g_foregroundHook;
 RECT g_appMenuRects[APP_MENU_MAX]{};
@@ -67,6 +71,9 @@ int g_activeCorner = -1;
 int g_themeIndex = 1;
 struct WindowTitleState { HWND hwnd; DWORD processId; BOOL dark; COLORREF caption, text; bool hasDark, hasCaption, hasText; };
 std::vector<WindowTitleState> g_originalWindowTitleStates;
+struct StageEntry { HWND hwnd; std::wstring title, app; };
+std::vector<StageEntry> g_stageEntries;
+int g_stageHover = -1;
 
 const Palette& Colors() {
     switch (g_themeIndex) {
@@ -505,7 +512,7 @@ void ShowTrayMenu() {
     else if (command >= 10 && command <= 13) {
         g_themeIndex = static_cast<int>(command - 10);
         g_glassTheme = g_themeIndex == 1;
-        for (HWND hwnd : { g_window, g_bar, g_dock, g_launcher, g_searchWindow }) {
+        for (HWND hwnd : { g_window, g_bar, g_dock, g_launcher, g_searchWindow, g_previewWindow, g_stageWindow }) {
             if (hwnd) { SetLayeredWindowAttributes(hwnd, 0, Colors().opacity, LWA_ALPHA); InvalidateRect(hwnd, nullptr, FALSE); }
         }
         if (g_searchWindow) {
@@ -554,11 +561,13 @@ constexpr LauncherApp LAUNCHER_APPS[] = {
     { L"File Explorer", L"explorer.exe" }, { L"Microsoft Edge", L"msedge.exe" }, { L"Notepad", L"notepad.exe" },
     { L"Calculator", L"calc.exe" }, { L"Settings", L"ms-settings:" }, { L"Paint", L"mspaint.exe" },
     { L"Task View", nullptr }, { L"Touch Keyboard", L"TabTip.exe" }, { L"Control Center", nullptr },
-    { L"Search", nullptr }, { L"Widgets", L"ms-widgets:" }, { L"Voice Typing", nullptr }, { L"Quick Look", nullptr }
+    { L"Search", nullptr }, { L"Widgets", L"ms-widgets:" }, { L"Voice Typing", nullptr }, { L"Quick Look", nullptr },
+    { L"Stage Manager", nullptr }, { L"AI Assistant", L"https://copilot.microsoft.com" }
 };
 
 void OpenSpotlight();
 void OpenQuickLook();
+void OpenStageManager();
 
 void SendWindowsShortcut(WORD key) {
     INPUT keys[4]{};
@@ -596,7 +605,8 @@ void LaunchApp(int index) {
     else if (index == 9) OpenSpotlight();
     else if (index == 11) SendWindowsShortcut('H');
     else if (index == 12) OpenQuickLook();
-    else if (index >= 0 && index < 13 && LAUNCHER_APPS[index].command)
+    else if (index == 13) OpenStageManager();
+    else if (index >= 0 && index < 15 && LAUNCHER_APPS[index].command)
         ShellExecuteW(nullptr, L"open", LAUNCHER_APPS[index].command, nullptr, nullptr, SW_SHOWNORMAL);
 }
 
@@ -609,7 +619,7 @@ int MatchingApp(const std::wstring& query) {
     if (query.empty()) return -1;
     const std::wstring needle = Lower(query);
     int partial = -1;
-    for (int i = 0; i < 13; ++i) {
+    for (int i = 0; i < 15; ++i) {
         if (i == 9) continue;
         const std::wstring name = Lower(LAUNCHER_APPS[i].name);
         if (name == needle) return i;
@@ -883,6 +893,115 @@ RECT LauncherAppRect(int index) {
     return RECT{ x, y, x + 172, y + 62 };
 }
 
+BOOL CALLBACK CollectStageWindows(HWND hwnd, LPARAM) {
+    if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER)) return TRUE;
+    if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+    DWORD processId = 0; GetWindowThreadProcessId(hwnd, &processId);
+    if (!processId || processId == GetCurrentProcessId()) return TRUE;
+    wchar_t title[512]{};
+    if (!GetWindowTextW(hwnd, title, 512)) return TRUE;
+    wchar_t className[128]{}; GetClassNameW(hwnd, className, 128);
+    if (wcscmp(className, L"Progman") == 0 || wcscmp(className, L"Shell_TrayWnd") == 0 || wcscmp(className, L"WorkerW") == 0) return TRUE;
+    std::wstring app = L"Application";
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (process) {
+        wchar_t path[MAX_PATH]{}; DWORD length = MAX_PATH;
+        if (QueryFullProcessImageNameW(process, 0, path, &length)) {
+            const wchar_t* base = wcsrchr(path, L'\\');
+            app = base ? base + 1 : path;
+            const size_t dot = app.find_last_of(L'.');
+            if (dot != std::wstring::npos) app.resize(dot);
+        }
+        CloseHandle(process);
+    }
+    g_stageEntries.push_back({ hwnd, title, app });
+    return g_stageEntries.size() < MAX_STAGE_ITEMS;
+}
+
+RECT StageCard(int index) {
+    const int top = 72 + index * 54;
+    return RECT{ 18, top, STAGE_WIDTH - 18, top + 48 };
+}
+
+void PaintStageManager(HDC target) {
+    RECT client{}; GetClientRect(g_stageWindow, &client);
+    HDC buffer = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, client.right, client.bottom);
+    HGDIOBJ oldBitmap = SelectObject(buffer, bitmap);
+    HBRUSH bg = CreateSolidBrush(Colors().bg); FillRect(buffer, &client, bg); DeleteObject(bg);
+    RECT heading{ 24, 18, STAGE_WIDTH - 20, 52 };
+    Label(buffer, L"Stage Manager", heading, 22, Colors().text, FW_SEMIBOLD);
+    RECT caption{ 26, 48, STAGE_WIDTH - 20, 68 };
+    Label(buffer, L"Open windows", caption, 12, Colors().secondary);
+    if (g_stageEntries.empty()) {
+        RECT empty{ 26, 100, STAGE_WIDTH - 20, 150 };
+        Label(buffer, L"No open app windows", empty, 14, Colors().secondary);
+    }
+    for (int i = 0; i < static_cast<int>(g_stageEntries.size()); ++i) {
+        const StageEntry& entry = g_stageEntries[i];
+        RECT card = StageCard(i);
+        Rounded(buffer, card, 12, g_stageHover == i ? Colors().hover : Colors().card);
+        RECT icon{ card.left + 8, card.top + 6, card.left + 44, card.bottom - 6 };
+        COLORREF color = RGB(88 + (i * 19) % 100, 130 + (i * 13) % 80, 205);
+        Rounded(buffer, icon, 10, color);
+        wchar_t initial[2]{ entry.app.empty() ? L'?' : entry.app[0], 0 };
+        CenterLabel(buffer, initial, icon, 18, Colors().text, FW_BOLD);
+        RECT app{ card.left + 54, card.top + 3, card.right - 8, card.top + 22 };
+        RECT title{ card.left + 54, card.top + 22, card.right - 8, card.bottom - 3 };
+        Label(buffer, entry.app.c_str(), app, 10, Colors().secondary);
+        Label(buffer, entry.title.c_str(), title, 12, Colors().text, FW_SEMIBOLD);
+    }
+    RECT footer{ 24, client.bottom - 27, STAGE_WIDTH - 20, client.bottom - 7 };
+    Label(buffer, L"Click a window to bring it forward  ·  Esc to close", footer, 10, Colors().secondary);
+    BitBlt(target, 0, 0, client.right, client.bottom, buffer, 0, 0, SRCCOPY);
+    SelectObject(buffer, oldBitmap); DeleteObject(bitmap); DeleteDC(buffer);
+}
+
+LRESULT CALLBACK StageManagerProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_MOUSEMOVE: {
+        POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) }; int hover = -1;
+        for (int i = 0; i < static_cast<int>(g_stageEntries.size()); ++i) { RECT card = StageCard(i); if (PtInRect(&card, point)) hover = i; }
+        if (hover != g_stageHover) { g_stageHover = hover; InvalidateRect(window, nullptr, FALSE); }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        for (int i = 0; i < static_cast<int>(g_stageEntries.size()); ++i) {
+            RECT card = StageCard(i); if (!PtInRect(&card, point)) continue;
+            HWND target = g_stageEntries[i].hwnd;
+            if (IsWindow(target)) { ShowWindow(target, SW_RESTORE); SetForegroundWindow(target); }
+            ShowWindow(window, SW_HIDE); break;
+        }
+        return 0;
+    }
+    case WM_KEYDOWN: if (wParam == VK_ESCAPE) ShowWindow(window, SW_HIDE); return 0;
+    case WM_PAINT: { PAINTSTRUCT ps{}; HDC dc = BeginPaint(window, &ps); PaintStageManager(dc); EndPaint(window, &ps); return 0; }
+    case WM_ACTIVATE: if (LOWORD(wParam) == WA_INACTIVE) ShowWindow(window, SW_HIDE); return 0;
+    case WM_CLOSE: ShowWindow(window, SW_HIDE); return 0;
+    case WM_DESTROY: g_stageWindow = nullptr; g_stageEntries.clear(); return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+void OpenStageManager() {
+    g_stageEntries.clear(); EnumWindows(CollectStageWindows, 0); g_stageHover = -1;
+    if (!g_stageWindow || !IsWindow(g_stageWindow)) {
+        HMONITOR monitor = MonitorFromWindow(g_bar, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO info{ sizeof(info) }; GetMonitorInfoW(monitor, &info);
+        int height = min(STAGE_HEIGHT, info.rcWork.bottom - info.rcWork.top - 32);
+        int y = info.rcMonitor.top + 42;
+        g_stageWindow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, STAGE_CLASS_NAME,
+            L"MacosSur Stage Manager", WS_POPUP, info.rcMonitor.left + 16, y, STAGE_WIDTH, height,
+            nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (g_stageWindow) SetWindowRgn(g_stageWindow, CreateRoundRectRgn(0, 0, STAGE_WIDTH + 1, height + 1, 18, 18), TRUE);
+    }
+    if (g_stageWindow) {
+        SetLayeredWindowAttributes(g_stageWindow, 0, Colors().opacity, LWA_ALPHA);
+        InvalidateRect(g_stageWindow, nullptr, TRUE); ShowWindow(g_stageWindow, SW_SHOWNORMAL); SetForegroundWindow(g_stageWindow);
+    }
+}
+
 void PaintLauncher(HDC target) {
     RECT client{ 0, 0, LAUNCHER_WIDTH, LAUNCHER_HEIGHT };
     HDC buffer = CreateCompatibleDC(target);
@@ -893,7 +1012,7 @@ void PaintLauncher(HDC target) {
     Label(buffer, L"Applications", heading, 24, Colors().text, FW_SEMIBOLD);
     RECT help{ 32, 61, LAUNCHER_WIDTH - 30, 88 };
     Label(buffer, L"Launch Windows apps from MacosSur", help, 13, Colors().secondary);
-    for (int i = 0; i < 13; ++i) {
+    for (int i = 0; i < 15; ++i) {
         RECT r = LauncherAppRect(i); Rounded(buffer, r, 14, g_launcherHover == i ? Colors().hover : Colors().card);
         RECT icon{ r.left + 10, r.top + 11, r.left + 50, r.top + 51 };
         COLORREF color = i == 8 ? Colors().accent : RGB(88 + (i * 13) % 100, 130 + (i * 11) % 80, 205);
@@ -913,13 +1032,13 @@ LRESULT CALLBACK LauncherProc(HWND window, UINT message, WPARAM wParam, LPARAM l
     switch (message) {
     case WM_MOUSEMOVE: {
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) }; int hover = -1;
-        for (int i = 0; i < 13; ++i) { RECT r = LauncherAppRect(i); if (PtInRect(&r, point)) hover = i; }
+        for (int i = 0; i < 15; ++i) { RECT r = LauncherAppRect(i); if (PtInRect(&r, point)) hover = i; }
         if (hover != g_launcherHover) { g_launcherHover = hover; InvalidateRect(window, nullptr, FALSE); }
         return 0;
     }
     case WM_LBUTTONUP: {
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        for (int i = 0; i < 13; ++i) { RECT r = LauncherAppRect(i); if (!PtInRect(&r, point)) continue;
+        for (int i = 0; i < 15; ++i) { RECT r = LauncherAppRect(i); if (!PtInRect(&r, point)) continue;
             LaunchApp(i);
             if (i != 9) ShowWindow(window, SW_HIDE);
             break;
@@ -1058,6 +1177,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (g_windowTitleTheme) { g_windowTitleTheme = false; RefreshWindowTitleTheme(); }
         if (g_searchWindow) DestroyWindow(g_searchWindow);
         if (g_previewWindow) DestroyWindow(g_previewWindow);
+        if (g_stageWindow) DestroyWindow(g_stageWindow);
         if (g_bar) { DestroyWindow(g_bar); g_bar = nullptr; }
         if (g_dock) { DestroyWindow(g_dock); g_dock = nullptr; }
         Shell_NotifyIconW(NIM_DELETE, &g_tray);
@@ -1094,6 +1214,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     WNDCLASSEXW previewClass{ sizeof(previewClass) };
     previewClass.lpfnWndProc = PreviewProc; previewClass.hInstance = instance; previewClass.hCursor = LoadCursorW(nullptr, IDC_ARROW); previewClass.lpszClassName = PREVIEW_CLASS_NAME;
     if (!RegisterClassExW(&previewClass)) return 9;
+    WNDCLASSEXW stageClass{ sizeof(stageClass) };
+    stageClass.lpfnWndProc = StageManagerProc; stageClass.hInstance = instance; stageClass.hCursor = LoadCursorW(nullptr, IDC_ARROW); stageClass.lpszClassName = STAGE_CLASS_NAME;
+    if (!RegisterClassExW(&stageClass)) return 10;
 
     HWND initialForeground = GetForegroundWindow();
     DWORD foregroundPid = 0; if (initialForeground) GetWindowThreadProcessId(initialForeground, &foregroundPid);
